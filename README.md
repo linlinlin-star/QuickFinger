@@ -71,7 +71,8 @@ quickefiger/
 
 - `.github/workflows/ci-lint.yml`：push `main` / PR 时做语法检查（`compileall` + `ruff` 的 `E9,F63,F7,F82`）。
 - `.github/workflows/ci-tests.yml`：push `main` / PR 时在 `windows-latest` 上跑 4 个状态机仿真测试；图片素材不入库，测试自动改用 `gesture_media/user_clip/fixtures/landmarks.json` 里的关键点 fixture。
-- 依赖版本见 `requirements.txt`。
+- `.github/workflows/release.yml`：push `v*` 标签时在 Windows / macOS / Linux 上用 PyInstaller 打包可执行文件并创建 GitHub Release（手动触发只打包、不发 Release）。打包入口为 `mediapipe_demo/build_release.py`。
+- 依赖版本见 `requirements.txt`。注意：当前手势操控后端是 Windows 专用（`ctypes.windll` / Win+Tab / Win+D），macOS / Linux 包只能预览，`--control` 需先做跨平台后端适配。
 
 ## Git 约定
 
