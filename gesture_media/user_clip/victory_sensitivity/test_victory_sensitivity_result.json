@@ -1,0 +1,25 @@
+{
+ "fails": [],
+ "builtin": {
+  "victory": "Victory",
+  "two_fingers": "None",
+  "open_palm": "Open_Palm",
+  "closed_fist": "Closed_Fist",
+  "pointing_up": "Pointing_Up",
+  "iloveyou": "ILoveYou",
+  "thumb_up": "Thumb_Up",
+  "thumb_down": "Thumb_Down",
+  "pinch": "None"
+ },
+ "victory_geo": {
+  "victory": true,
+  "two_fingers": false,
+  "open_palm": false,
+  "closed_fist": false,
+  "pointing_up": false,
+  "iloveyou": false,
+  "thumb_up": false,
+  "thumb_down": false,
+  "pinch": false
+ }
+}

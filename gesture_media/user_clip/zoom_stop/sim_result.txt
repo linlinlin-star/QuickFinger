@@ -1,0 +1,23 @@
+thumb_up  frame 13 score 0.695 gate ok
+thumb_down frame 33 score 0.514 gate ok
+open_palm frame 0 label Open_Palm
+pointing  frame 17 label None
+  gate(open_palm 误标 Thumb_Up) = False  (误标 Thumb_Down) = False
+  gate(pointing 误标 Thumb_Up) = False  (误标 Thumb_Down) = False
+
+场景                                                   旧逻辑 total(in+out) 新逻辑 total(in+out)
+------------------------------------------------------------------------------------------
+S1 点赞→停手(残留 Thumb_Up 标签, 张开手关键点)                      23  in=23 out=0    5  in=5 out=0
+      停手后(t>=1.0s)触发次数: 旧=18  新=0    新 zoom_end t=[1.07]
+S2 点赞→停手(Thumb_Up/None 逐帧交替闪烁, 张开手)                   23  in=23 out=0    5  in=5 out=0
+      停手后(t>=1.0s)触发次数: 旧=18  新=0    新 zoom_end t=[1.07]
+S3 点赞→手离开画面(info=None)                                  6  in=6 out=0    5  in=5 out=0
+      停手后(t>=1.0s)触发次数: 旧=1  新=0    新 zoom_end t=[1.07]
+S4 点赞→换成向上指手型(标签 None)                                  6  in=6 out=0    5  in=5 out=0
+      停手后(t>=1.0s)触发次数: 旧=1  新=0    新 zoom_end t=[1.07]
+S5 点赞 1s → 直接切倒赞 2s                                   17  in=6 out=11  16  in=5 out=11
+      停手后(t>=1.0s)触发次数: 旧=12  新=11    新 zoom_end t=[]
+S6 点赞中途偶发 1 帧 None(手型不变)                              18  in=18 out=0  17  in=17 out=0
+      停手后(t>=1.0s)触发次数: 旧=13  新=12    新 zoom_end t=[]
+S7 倒赞→停手(残留 Thumb_Down 标签, 张开手)                       23  in=0 out=23    5  in=0 out=5
+      停手后(t>=1.0s)触发次数: 旧=18  新=0    新 zoom_end t=[1.07]
