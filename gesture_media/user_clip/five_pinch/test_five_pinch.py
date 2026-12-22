@@ -15,7 +15,9 @@
 """
 import os, sys, json
 
-ROOT = r"D:\Dwork\quickefiger\mediapipe_demo"
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+ROOT = os.path.join(REPO, "mediapipe_demo")
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
@@ -27,11 +29,13 @@ from mediapipe.tasks.python import vision
 
 import run_dynamic_control as dmc
 
-MEDIA_IMG = r"D:\Dwork\quickefiger\gesture_media\images"
+MEDIA_IMG = os.path.join(REPO, "gesture_media", "images")
+FIXTURE = os.path.join(REPO, "gesture_media", "user_clip", "fixtures", "landmarks.json")
 MODEL = os.path.join(ROOT, "assets", "gesture_recognizer.task")
 FPS = 30.0
 W, H = 960, 540
 SW, SH = 2560, 1440
+IMG_NAMES = ("pinch", "closed_fist", "open_palm", "victory", "two_fingers", "thumb_up")
 
 
 def letterbox(img):
@@ -47,14 +51,22 @@ def letterbox(img):
 
 
 def load_images():
+    """优先从本地图片提取关键点；图片不存在（如 CI）时用仓库内 fixture。"""
+    paths = {n: os.path.join(MEDIA_IMG, n + ".jpg") for n in IMG_NAMES}
+    use_fixture = bool(os.environ.get("GESTURE_USE_LANDMARK_FIXTURE")) or not all(
+        os.path.isfile(p) for p in paths.values())
+    if use_fixture:
+        with open(FIXTURE, encoding="utf-8") as f:
+            data = json.load(f)["letterbox_960x540"]
+        return {n: [tuple(p) for p in data[n]] for n in IMG_NAMES}
     opts = vision.GestureRecognizerOptions(
         base_options=mp_tasks.BaseOptions(model_asset_path=MODEL),
         running_mode=vision.RunningMode.IMAGE, num_hands=1,
         min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
     rec = vision.GestureRecognizer.create_from_options(opts)
     out = {}
-    for name in ("pinch", "closed_fist", "open_palm", "victory", "two_fingers", "thumb_up"):
-        img = cv2.imread(os.path.join(MEDIA_IMG, name + ".jpg"))
+    for name in IMG_NAMES:
+        img = cv2.imread(paths[name])
         img = letterbox(img)
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         res = rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
@@ -185,9 +197,10 @@ def main():
     for k in ("T1 open_palm 不触发拖动",):
         pass
     print("FAILS:", fails if fails else "无（全部通过）")
-    json.dump({"fails": fails}, open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+    json.dump({"fails": fails}, open(os.path.join(HERE,
                                                   "test_five_pinch_result.json"), "w", encoding="utf-8"),
               ensure_ascii=False)
+    sys.exit(1 if fails else 0)
 
 
 if __name__ == "__main__":

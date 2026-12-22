@@ -67,6 +67,12 @@ quickefiger/
   - `hold_hotkeys/` 静态长按 3 秒 = 系统快捷键
   - `victory_sensitivity/` 剪刀手左键单击灵敏度修复
 
+## CI（GitHub Actions）
+
+- `.github/workflows/ci-lint.yml`：push `main` / PR 时做语法检查（`compileall` + `ruff` 的 `E9,F63,F7,F82`）。
+- `.github/workflows/ci-tests.yml`：push `main` / PR 时在 `windows-latest` 上跑 4 个状态机仿真测试；图片素材不入库，测试自动改用 `gesture_media/user_clip/fixtures/landmarks.json` 里的关键点 fixture。
+- 依赖版本见 `requirements.txt`。
+
 ## Git 约定
 
 以下内容由 `.gitignore` 排除，不入库：`.venv/`、`__pycache__/`、`*.log`、`mediapipe_demo/outputs/` 全部生成物、`gesture_media` 下网上搜集的图片 / 视频素材，以及用户个人视频与截图（`gesture_media/user_clip/videos/`、`gesture_media/user_clip/down_poses/down_0*.png`）。仓库只保留源码、文档、测试脚本和 `user_clip` 下的结果 JSON。

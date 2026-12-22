@@ -19,28 +19,46 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
-ROOT = r"D:\Dwork\quickefiger\mediapipe_demo"
-IMG_DIR = r"D:\Dwork\quickefiger\gesture_media\images"
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+ROOT = os.path.join(REPO, "mediapipe_demo")
+IMG_DIR = os.path.join(REPO, "gesture_media", "images")
+FIXTURE = os.path.join(REPO, "gesture_media", "user_clip", "fixtures", "landmarks.json")
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 import run_dynamic_control as dmc
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 FPS = 30.0
+NAMES = ("victory", "two_fingers", "open_palm", "closed_fist", "pointing_up",
+         "iloveyou", "thumb_up", "thumb_down", "pinch")
 
-_opts = vision.GestureRecognizerOptions(
-    base_options=mp_tasks.BaseOptions(model_asset_path=os.path.join(ROOT, "assets", "gesture_recognizer.task")),
-    running_mode=vision.RunningMode.IMAGE, num_hands=1,
-    min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
-_rec = vision.GestureRecognizer.create_from_options(_opts)
 
-LMS, BUILTIN = {}, {}
-for _name in ("victory", "two_fingers", "open_palm", "closed_fist", "pointing_up",
-              "iloveyou", "thumb_up", "thumb_down", "pinch"):
-    _img = cv2.imread(os.path.join(IMG_DIR, _name + ".jpg"))
-    _res = _rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(_img, cv2.COLOR_BGR2RGB)))
-    LMS[_name] = [(float(p.x), float(p.y), float(p.z)) for p in _res.hand_landmarks[0]]
-    BUILTIN[_name] = _res.gestures[0][0].category_name if _res.gestures else "None"
+def load_landmarks():
+    """优先从本地图片提取关键点；图片不存在（如 CI）时用仓库内 fixture。"""
+    paths = {n: os.path.join(IMG_DIR, n + ".jpg") for n in NAMES}
+    use_fixture = bool(os.environ.get("GESTURE_USE_LANDMARK_FIXTURE")) or not all(
+        os.path.isfile(p) for p in paths.values())
+    if not use_fixture:
+        opts = vision.GestureRecognizerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=os.path.join(ROOT, "assets", "gesture_recognizer.task")),
+            running_mode=vision.RunningMode.IMAGE, num_hands=1,
+            min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
+        rec = vision.GestureRecognizer.create_from_options(opts)
+        lms, builtin = {}, {}
+        for name in NAMES:
+            img = cv2.imread(paths[name])
+            res = rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+            lms[name] = [(float(p.x), float(p.y), float(p.z)) for p in res.hand_landmarks[0]]
+            builtin[name] = res.gestures[0][0].category_name if res.gestures else "None"
+        return lms, builtin
+    with open(FIXTURE, encoding="utf-8") as f:
+        data = json.load(f)
+    lms = {n: [tuple(p) for p in data["raw"][n]] for n in NAMES}
+    builtin = {n: data["builtin"].get(n, "None") for n in NAMES}
+    return lms, builtin
+
+
+LMS, BUILTIN = load_landmarks()
 
 V_LM = LMS["victory"]
 TWO_LM = LMS["two_fingers"]
@@ -215,3 +233,4 @@ json.dump({"fails": fails, "builtin": BUILTIN,
            "victory_geo": {k: bool(v[0]) for k, v in res.items()}},
           open(os.path.join(HERE, "test_victory_sensitivity_result.json"), "w", encoding="utf-8"),
           ensure_ascii=False, indent=1)
+sys.exit(1 if fails else 0)

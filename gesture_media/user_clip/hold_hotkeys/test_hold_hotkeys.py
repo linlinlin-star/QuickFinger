@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """静态手势长按 3 秒 → 系统快捷键（Open_Palm=Win+Tab，Closed_Fist=Win+D）状态机仿真测试（DryRunBackend）。"""
 import os, sys, json
-ROOT = r"D:\Dwork\quickefiger\mediapipe_demo"
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+ROOT = os.path.join(REPO, "mediapipe_demo")
+TWO_IMG = os.path.join(REPO, "gesture_media", "images", "two_fingers.jpg")
+FIXTURE = os.path.join(REPO, "gesture_media", "user_clip", "fixtures", "landmarks.json")
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 import cv2
@@ -10,7 +14,6 @@ from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 import run_dynamic_control as dmc
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 FPS = 30.0
 
 
@@ -87,14 +90,18 @@ s3.feed("Open_Palm", s3.sec(1.6))
 check("H5 中途 2 帧 None 闪烁不重置计时", s3.c("win_tab") == 1, f"win_tab={s3.c('win_tab')} hold={s3.ctrl._hold_gesture}")
 
 # H6: 动态手势占用（双指）期间不计时；回到空闲后需重新按满 3s
-opts = vision.GestureRecognizerOptions(
-    base_options=mp_tasks.BaseOptions(model_asset_path=os.path.join(ROOT, "assets", "gesture_recognizer.task")),
-    running_mode=vision.RunningMode.IMAGE, num_hands=1,
-    min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
-rec = vision.GestureRecognizer.create_from_options(opts)
-img = cv2.imread(r"D:\Dwork\quickefiger\gesture_media\images\two_fingers.jpg")
-res = rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
-TWO_LM = [(float(p.x), float(p.y), float(p.z)) for p in res.hand_landmarks[0]]
+if os.environ.get("GESTURE_USE_LANDMARK_FIXTURE") or not os.path.isfile(TWO_IMG):
+    with open(FIXTURE, encoding="utf-8") as f:
+        TWO_LM = [tuple(p) for p in json.load(f)["raw"]["two_fingers"]]
+else:
+    opts = vision.GestureRecognizerOptions(
+        base_options=mp_tasks.BaseOptions(model_asset_path=os.path.join(ROOT, "assets", "gesture_recognizer.task")),
+        running_mode=vision.RunningMode.IMAGE, num_hands=1,
+        min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
+    rec = vision.GestureRecognizer.create_from_options(opts)
+    img = cv2.imread(TWO_IMG)
+    res = rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+    TWO_LM = [(float(p.x), float(p.y), float(p.z)) for p in res.hand_landmarks[0]]
 s4 = Seq()
 s4.feed("None", 3)
 s4.feed("Open_Palm", s4.sec(2.0))
@@ -137,3 +144,4 @@ print("\n===== 汇总 =====")
 print("FAILS:", fails if fails else "无（全部通过）")
 json.dump({"fails": fails}, open(os.path.join(HERE, "test_hold_hotkeys_result.json"), "w", encoding="utf-8"),
           ensure_ascii=False)
+sys.exit(1 if fails else 0)

@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """我爱你手势（ILoveYou）= 右键单击：状态机仿真测试（DryRunBackend，不注入真实鼠标事件）。"""
 import os, sys, json
-ROOT = r"D:\Dwork\quickefiger\mediapipe_demo"
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+ROOT = os.path.join(REPO, "mediapipe_demo")
+TWO_IMG = os.path.join(REPO, "gesture_media", "images", "two_fingers.jpg")
+FIXTURE = os.path.join(REPO, "gesture_media", "user_clip", "fixtures", "landmarks.json")
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 import run_dynamic_control as dmc
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 FPS = 30.0
 
 
@@ -64,18 +67,22 @@ check("T3 冷却期内切换手势不连点（右键未增加）", s.c("right_cl
       f"right {t_before} -> {s.c('right_click')}")
 
 # T4 动态手势占用（双指并拢稳定中，内置标签却给 ILoveYou）时不触发右键
-import cv2
-import mediapipe as mp
-from mediapipe.tasks import python as mp_tasks
-from mediapipe.tasks.python import vision
-_opts = vision.GestureRecognizerOptions(
-    base_options=mp_tasks.BaseOptions(model_asset_path=os.path.join(ROOT, "assets", "gesture_recognizer.task")),
-    running_mode=vision.RunningMode.IMAGE, num_hands=1,
-    min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
-_rec = vision.GestureRecognizer.create_from_options(_opts)
-_img = cv2.imread(r"D:\Dwork\quickefiger\gesture_media\images\two_fingers.jpg")
-_res = _rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(_img, cv2.COLOR_BGR2RGB)))
-TWO_LM = [(float(p.x), float(p.y), float(p.z)) for p in _res.hand_landmarks[0]]
+if os.environ.get("GESTURE_USE_LANDMARK_FIXTURE") or not os.path.isfile(TWO_IMG):
+    with open(FIXTURE, encoding="utf-8") as f:
+        TWO_LM = [tuple(p) for p in json.load(f)["raw"]["two_fingers"]]
+else:
+    import cv2
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_tasks
+    from mediapipe.tasks.python import vision
+    _opts = vision.GestureRecognizerOptions(
+        base_options=mp_tasks.BaseOptions(model_asset_path=os.path.join(ROOT, "assets", "gesture_recognizer.task")),
+        running_mode=vision.RunningMode.IMAGE, num_hands=1,
+        min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5)
+    _rec = vision.GestureRecognizer.create_from_options(_opts)
+    _img = cv2.imread(TWO_IMG)
+    _res = _rec.recognize(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(_img, cv2.COLOR_BGR2RGB)))
+    TWO_LM = [(float(p.x), float(p.y), float(p.z)) for p in _res.hand_landmarks[0]]
 s2 = Seq()
 s2.feed("None", 3)
 s2.feed("ILoveYou", 12, lms=TWO_LM)
@@ -98,3 +105,4 @@ print("\n===== 汇总 =====")
 print("FAILS:", fails if fails else "无（全部通过）")
 json.dump({"fails": fails}, open(os.path.join(HERE, "test_iloveyou_right_click_result.json"), "w",
                                   encoding="utf-8"), ensure_ascii=False)
+sys.exit(1 if fails else 0)
