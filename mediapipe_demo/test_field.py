@@ -1546,7 +1546,7 @@ def main():
     p.add_argument("--max-width", type=int, default=960, help="识别输入帧最大宽度（默认 960）")
     p.add_argument("--duration", type=float, default=0.0, help="摄像头模式下运行秒数，0 表示不限")
     p.add_argument("--gain", type=float, default=1.25, help="捏合移动指针的相对增益（默认 1.25）")
-    p.add_argument("--deadzone", type=float, default=0.002, help="捏合移动防抖死区（默认 0.002）")
+    p.add_argument("--deadzone", type=float, default=0.0003, help="捏合移动防抖死区（默认 0.0003）")
     p.add_argument("--smooth", type=float, default=0.55, help="捏合移动平滑系数（0~1，默认 0.55）")
     p.add_argument("--swipe-min", type=float, default=0.10, help="滑动识别最小位移（默认 0.10）")
     p.add_argument("--swipe-steps", type=int, default=3, help="每次触发滚动的格数（默认 3）")

@@ -577,7 +577,7 @@ class DynamicMouseController:
     SWIPE_IDLE_EPS = 0.006
 
     def __init__(self, backend, screen_w: int, screen_h: int,
-                 gain: float = 1.25, deadzone: float = 0.002, smooth: float = 0.55,
+                 gain: float = 1.25, deadzone: float = 0.0003, smooth: float = 0.55,
                  swipe_min_dist: float = SWIPE_MIN_DIST, swipe_steps: int = 3,
                  swipe_repeat_s: float = SWIPE_REPEAT_S):
         self.backend = backend
@@ -837,9 +837,9 @@ class DynamicMouseController:
         ny = self.y + dy * self.screen_h * self.gain
         nx = max(0.0, min(float(self.screen_w - 1), nx))
         ny = max(0.0, min(float(self.screen_h - 1), ny))
+        # self.x/y 保留浮点位置（sub-pixel 累积），避免低速移动时每帧 round 丢掉零头 → 走几帧跳一下
+        self.x, self.y = nx, ny
         ix, iy = int(round(nx)), int(round(ny))
-        # 如果贴到屏幕边缘，保持浮点位置与实际指针一致，避免继续累积
-        self.x, self.y = float(ix), float(iy)
         if ix != self.backend.x or iy != self.backend.y:
             self.backend.move(ix, iy)
 
@@ -1929,34 +1929,61 @@ def run(args):
                 state.sent_at[ts] = time.perf_counter()
             recognizer.recognize_async(mp_img, ts)
 
-            timeout = 0.12 if not is_camera else 0.045
-            deadline = time.perf_counter() + timeout
-            with state.cond:
-                while ts not in state.results_by_ts:
-                    rem = deadline - time.perf_counter()
-                    if rem <= 0:
-                        break
-                    state.cond.wait(rem)
-                if ts in state.results_by_ts:
-                    latest_info = state.results_by_ts.pop(ts)
-                elif state.latest is not None:
-                    latest_info = state.latest
-                if state.latencies:
-                    last_latency = state.latencies[-1]
+            fresh_info = False
+            if is_camera:
+                # 摄像头模式：不等本帧结果，把已到达的结果按时间顺序依次喂给 controller，
+                # 让采集/绘制/预览与异步推理重叠；否则每帧等结果+绘制会把循环拖到 15~20 FPS，
+                # 指针表现为“一卡一卡”。
+                with state.cond:
+                    ready_ts = sorted(state.results_by_ts)
+                    ready = [state.results_by_ts.pop(k) for k in ready_ts]
+                    if state.latencies:
+                        last_latency = state.latencies[-1]
+                for ri, rinfo in enumerate(ready):
+                    rts = int(rinfo.get("ts", ts))
+                    if rinfo.get("landmarks"):
+                        last_hand_wall = time.perf_counter()
+                    elif (fallback is not None and ri == len(ready) - 1
+                          and (time.perf_counter() - last_hand_wall) <= fallback.FALLBACK_KEEP_S):
+                        fb_info = fallback.detect(frame, rts)
+                        if fb_info is not None:
+                            rinfo = fb_info
+                            last_hand_wall = time.perf_counter()
+                    controller.update(rinfo, rts)
+                    latest_info = rinfo
+                    fresh_info = True
+                if not ready and state.latest is not None:
+                    latest_info = state.latest   # 只给 HUD 显示，不重复 update
+            else:
+                timeout = 0.12
+                deadline = time.perf_counter() + timeout
+                with state.cond:
+                    while ts not in state.results_by_ts:
+                        rem = deadline - time.perf_counter()
+                        if rem <= 0:
+                            break
+                        state.cond.wait(rem)
+                    if ts in state.results_by_ts:
+                        latest_info = state.results_by_ts.pop(ts)
+                    elif state.latest is not None:
+                        latest_info = state.latest
+                    if state.latencies:
+                        last_latency = state.latencies[-1]
 
-            # 主通路没检出人手时的回退：只在最近（FALLBACK_KEEP_S 内）看到过手时才启用，
-            # 避免画面里长时间没手时每帧多跑推理拖慢帧率
-            if latest_info and latest_info.get("landmarks"):
-                last_hand_wall = time.perf_counter()
-            elif fallback is not None and (time.perf_counter() - last_hand_wall) <= fallback.FALLBACK_KEEP_S:
-                fb_info = fallback.detect(frame, ts)
-                if fb_info is not None:
-                    latest_info = fb_info
+                # 主通路没检出人手时的回退：只在最近（FALLBACK_KEEP_S 内）看到过手时才启用，
+                # 避免画面里长时间没手时每帧多跑推理拖慢帧率
+                if latest_info and latest_info.get("landmarks"):
                     last_hand_wall = time.perf_counter()
+                elif fallback is not None and (time.perf_counter() - last_hand_wall) <= fallback.FALLBACK_KEEP_S:
+                    fb_info = fallback.detect(frame, ts)
+                    if fb_info is not None:
+                        latest_info = fb_info
+                        last_hand_wall = time.perf_counter()
 
-            controller.update(latest_info, ts)
+                controller.update(latest_info, ts)
+                fresh_info = True
 
-            if args.debug_metrics and latest_info and latest_info.get("landmarks"):
+            if args.debug_metrics and fresh_info and latest_info and latest_info.get("landmarks"):
                 m = controller.metrics or {}
                 keys = ("r8", "r12", "r16", "r20", "d48", "sep", "sep_ratio", "ring_ratio")
                 pos_txt = ""
@@ -1972,7 +1999,7 @@ def run(args):
                 gm = controller.gather_metrics
                 if gm:
                     g_txt += " " + " ".join(f"ga_{k}={float(v):.3f}" for k, v in gm.items())
-                print(f"DBG t={ts} stable={controller.stable_pose} raw={controller.raw_pose} "
+                print(f"DBG t={int(round(controller.clock * 1000))} stable={controller.stable_pose} raw={controller.raw_pose} "
                       + " ".join(f"{k}={float(m.get(k, 0.0)):.3f}" for k in keys) + pos_txt + g_txt,
                       flush=True)
 
@@ -2072,7 +2099,7 @@ def main():
     p.add_argument("--control", action="store_true",
                    help="真正接管 Windows 鼠标/滚轮/缩放/左键（不传则只做模拟预览，不注入系统事件）")
     p.add_argument("--gain", type=float, default=1.25, help="捏合移动鼠标的相对增益（默认 1.25）")
-    p.add_argument("--deadzone", type=float, default=0.002, help="捏合移动防抖死区（默认 0.002）")
+    p.add_argument("--deadzone", type=float, default=0.0003, help="捏合移动防抖死区（默认 0.0003）")
     p.add_argument("--smooth", type=float, default=0.55, help="捏合移动平滑系数（0~1，默认 0.55）")
     p.add_argument("--swipe-min", type=float, default=0.10, help="滑动识别最小位移（单位画面高度，默认 0.10）")
     p.add_argument("--swipe-steps", type=int, default=3, help="每次触发滚动的滚轮格数（默认 3）")
