@@ -66,9 +66,11 @@ from float_capsule import FloatingCapsule
 from personal_adapt import VictoryPersonalTuner
 from tray_app import TrayApp, TrayState
 from updater import UpdateManager, get_current_version
+from window_icon import apply_window_icon, set_process_app_user_model_id
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(ROOT, "assets")
+APP_ICON_PATH = os.path.join(ASSETS, "tray_icon.ico")
 OUTPUTS = os.path.join(ROOT, "outputs")
 os.makedirs(OUTPUTS, exist_ok=True)
 
@@ -2068,6 +2070,8 @@ def run(args):
     show = not args.no_show
     if show:
         _enable_dpi_awareness()
+        if os.name == "nt":
+            set_process_app_user_model_id()
 
     # 系统托盘：摄像头模式默认“只驻留托盘、桌面不弹任何窗口”；离线视频默认保持旧行为
     args_tray = bool(getattr(args, "tray", False))
@@ -2094,6 +2098,9 @@ def run(args):
     # 避免窗口已关闭时仍多渲染一帧（甚至被 imshow 重新建出来）。
     preview_window_live = False
     panel_window_live = False
+    # OpenCV 窗口默认使用 HighGUI 图标；每个新窗口首次显示后写入 QuickFinger 应用图标
+    preview_icon_applied = False
+    panel_icon_applied = False
     # 仅在窗口真正可见时才渲染/绘制（写入统计，便于验证后台没有空转渲染）
     preview_render_frames = 0
     panel_render_frames = 0
@@ -2109,7 +2116,7 @@ def run(args):
             _usnap = updater.snapshot()
             tray_state.set_update_info(_usnap.get("menu_label", "检查更新"),
                                        bool(_usnap.get("busy", False)))
-        tray = TrayApp(tray_state, icon_path=os.path.join(ASSETS, "tray_icon.ico"))
+        tray = TrayApp(tray_state, icon_path=APP_ICON_PATH)
         try:
             tray_started = tray.start()
         except Exception as exc:
@@ -2133,6 +2140,7 @@ def run(args):
         try:
             panel.open_window()
             panel.render(force=True)
+            panel_icon_applied = apply_window_icon(PANEL_TITLE, APP_ICON_PATH)
         except Exception as exc:
             print("PANEL  -> 控制面板打开失败：", exc)
             panel_visible = False
@@ -2184,6 +2192,7 @@ def run(args):
                     preview_visible = False
                     preview_pinned = False
                     preview_window_live = False
+                    preview_icon_applied = False
                     try:
                         cv2.destroyWindow(PREVIEW_TITLE)
                     except Exception:
@@ -2195,6 +2204,7 @@ def run(args):
                     panel_visible = False
                     panel_pinned = False
                     panel_window_live = False
+                    panel_icon_applied = False
                     try:
                         cv2.destroyWindow(PANEL_TITLE)
                     except Exception:
@@ -2224,11 +2234,13 @@ def run(args):
                                 panel.render(force=True)
                                 panel_pinned = False
                                 panel_window_live = False   # 等本帧 imshow 后再标记为已显示
+                                panel_icon_applied = False
                                 needs_position = True
                             except Exception as exc:
                                 print("PANEL  -> 控制面板显示失败：", exc)
                                 panel_visible = False
                                 panel_window_live = False
+                                panel_icon_applied = False
                         else:
                             try:
                                 cv2.destroyWindow(PANEL_TITLE)
@@ -2236,6 +2248,7 @@ def run(args):
                                 pass
                             panel_pinned = False
                             panel_window_live = False
+                            panel_icon_applied = False
                         if tray_state is not None:
                             tray_state.set_panel_visible(panel_visible)
                     elif action == "toggle_preview":
@@ -2243,6 +2256,7 @@ def run(args):
                         if preview_visible:
                             preview_pinned = False
                             preview_window_live = False   # 等本帧 imshow 后再标记为已显示
+                            preview_icon_applied = False
                             needs_position = True
                         else:
                             try:
@@ -2251,6 +2265,7 @@ def run(args):
                                 pass
                             preview_pinned = False
                             preview_window_live = False
+                            preview_icon_applied = False
                         if tray_state is not None:
                             tray_state.set_preview_visible(preview_visible)
                     elif action == "update_primary":
@@ -2425,10 +2440,14 @@ def run(args):
                 if preview_visible and frame_out is not None:
                     cv2.imshow(PREVIEW_TITLE, frame_out)
                     preview_window_live = True
+                    if not preview_icon_applied:
+                        preview_icon_applied = apply_window_icon(PREVIEW_TITLE, APP_ICON_PATH)
                 if panel is not None and panel_visible:
                     cv2.imshow(PANEL_TITLE, panel.render())
                     panel_window_live = True
                     panel_render_frames += 1
+                    if not panel_icon_applied:
+                        panel_icon_applied = apply_window_icon(PANEL_TITLE, APP_ICON_PATH)
                 active_windows = bool(preview_visible or (panel is not None and panel_visible))
                 if active_windows:
                     if needs_position:
@@ -2457,6 +2476,7 @@ def run(args):
                                 panel.render(force=True)
                                 panel_pinned = False
                                 panel_window_live = False
+                                panel_icon_applied = False
                                 needs_position = True
                             except Exception as exc:
                                 print("PANEL  -> 显示失败：", exc)
@@ -2469,6 +2489,7 @@ def run(args):
                                 pass
                             panel_pinned = False
                             panel_window_live = False
+                            panel_icon_applied = False
                         if tray_state is not None:
                             tray_state.set_panel_visible(panel_visible)
 
