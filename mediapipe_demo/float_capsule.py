@@ -26,6 +26,8 @@ if os.name == "nt":
 else:  # pragma: no cover
     wintypes = None
 
+MIN_SCALE = 0.35             # 最小 0.35×：圆形胶囊约 32px（主体 24px + 光圈留边）
+MAX_SCALE = 1.40
 COMPACT_THRESHOLD = 0.80     # scale <= 0.80 时进入只显示图标的圆形胶囊模式
 BASE_HEIGHT = 68.0           # scale=1.0 时胶囊主体高度（px）
 ICON_SIZE = 128
@@ -42,15 +44,15 @@ def render_capsule(icon_dir: str, icon_key: str, action_text: str,
                    progress: float | None = None, scale: float = 1.0,
                    icon_cache: dict | None = None) -> Image.Image:
     """绘制胶囊 RGBA 图像（透明背景，供 UpdateLayeredWindow 使用）。"""
-    scale = max(0.65, min(1.40, float(scale)))
+    scale = max(MIN_SCALE, min(MAX_SCALE, float(scale)))
     compact = scale <= COMPACT_THRESHOLD
-    body_h = max(34, int(round(BASE_HEIGHT * scale)))
+    body_h = max(24, int(round(BASE_HEIGHT * scale)))
     rim_pad = max(4, int(round(5 * scale)))
     pad_y = max(4, int(round(6 * scale)))
     icon_size = max(24, body_h - 2 * pad_y)
 
     if compact:
-        icon_size = max(24, body_h - 2 * max(4, int(round(7 * scale))))
+        icon_size = max(16, body_h - 2 * max(3, int(round(6 * scale))))
         body_w = body_h
     else:
         font_px = max(15, int(round(17 * scale)))
@@ -286,7 +288,7 @@ class FloatingCapsule:
     def show(self, icon_key: str, action_text: str,
              progress: float | None, scale: float):
         progress_n = None if progress is None else round(max(0.0, min(1.0, float(progress))), 3)
-        scale_n = round(max(0.65, min(1.40, float(scale))), 2)
+        scale_n = round(max(MIN_SCALE, min(MAX_SCALE, float(scale))), 2)
         sig = (str(icon_key), str(action_text), progress_n, scale_n)
         with self._lock:
             self._pending = {"visible": True, "icon": str(icon_key), "text": str(action_text),

@@ -27,6 +27,8 @@ SECTION_H = 182
 SECTION_GAP = 8
 ROW_H = 46
 CAPSULE_CARD_H = 110
+CAPSULE_MIN_SCALE = 0.35
+CAPSULE_MAX_SCALE = 1.40
 CAPSULE_COMPACT_THRESHOLD = 0.80   # 与 float_capsule.COMPACT_THRESHOLD 保持一致
 
 # 统一单色暗黑主题（RGB）：黑/白/灰，不使用彩色强调色
@@ -71,7 +73,7 @@ SETTING_LIMITS = {
     "click_cooldown_s": (0.15, 1.20),
     "zoom_repeat_s": (0.08, 0.40),
     "hold_seconds": (1.0, 5.0),
-    "capsule_size": (0.65, 1.40),
+    "capsule_size": (CAPSULE_MIN_SCALE, CAPSULE_MAX_SCALE),
 }
 INT_KEYS = {"swipe_steps"}
 BOOL_KEYS = {"five_pinch_enabled", "zoom_gate_enabled", "capsule_enabled"}
@@ -169,8 +171,8 @@ SLIDERS = [
      "decimals": 2, "fmt": "{:.2f} s"},
     {"key": "hold_seconds", "label": "长按触发", "min": 1.0, "max": 5.0, "step": 0.25,
      "decimals": 2, "fmt": "{:.2f} s"},
-    {"key": "capsule_size", "label": "胶囊大小", "min": 0.65, "max": 1.40, "step": 0.05,
-     "decimals": 2, "fmt": "{:.2f}×"},
+    {"key": "capsule_size", "label": "胶囊大小", "min": CAPSULE_MIN_SCALE, "max": CAPSULE_MAX_SCALE,
+     "step": 0.05, "decimals": 2, "fmt": "{:.2f}×"},
 ]
 SLIDER_BY_KEY = {s["key"]: s for s in SLIDERS}
 

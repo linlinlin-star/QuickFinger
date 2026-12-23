@@ -74,15 +74,18 @@ def main():
         print("== T1 设置：默认关闭 / 大小范围 / 持久化 ==")
         s = cp.UserSettings(os.path.join(tmp, "s1.json"))
         check("T1a", "悬浮胶囊默认关闭", s.get("capsule_enabled") is False)
-        check("T1b", "默认大小 1.00 且阈值常量一致",
+        check("T1b", "默认大小 1.00、阈值与最小/最大常量一致",
               abs(float(s.get("capsule_size")) - 1.00) < 1e-9
-              and cp.CAPSULE_COMPACT_THRESHOLD == fc.COMPACT_THRESHOLD,
-              f"size={s.get('capsule_size')} threshold={fc.COMPACT_THRESHOLD}")
+              and cp.CAPSULE_COMPACT_THRESHOLD == fc.COMPACT_THRESHOLD
+              and cp.CAPSULE_MIN_SCALE == fc.MIN_SCALE == 0.35
+              and cp.CAPSULE_MAX_SCALE == fc.MAX_SCALE == 1.40
+              and cp.SETTING_LIMITS["capsule_size"] == (0.35, 1.40),
+              f"size={s.get('capsule_size')} range={cp.CAPSULE_MIN_SCALE}~{cp.CAPSULE_MAX_SCALE}")
         s.set("capsule_size", 0.01)
-        lo_ok = abs(float(s.get("capsule_size")) - 0.65) < 1e-9
+        lo_ok = abs(float(s.get("capsule_size")) - 0.35) < 1e-9
         s.set("capsule_size", 9.0)
         hi_ok = abs(float(s.get("capsule_size")) - 1.40) < 1e-9
-        check("T1c", "大小滑块限制在 0.65~1.40", lo_ok and hi_ok, str(s.get("capsule_size")))
+        check("T1c", "大小滑块限制在 0.35~1.40", lo_ok and hi_ok, str(s.get("capsule_size")))
         s.set("capsule_enabled", True)
         s.set("capsule_size", 0.80)
         s.set("capsule_x", 321)
@@ -111,8 +114,10 @@ def main():
               and cp.UserSettings(os.path.join(tmp, "s2.json")).get("capsule_enabled") is True
               and ctrl.gain == 1.25)
         row = panel._slider_rows["capsule_size"]
-        # 0.80 位于滑块 20% 处
-        x80 = cp.SLIDER_X0 + int(round((cp.SLIDER_X1 - cp.SLIDER_X0) * 0.2))
+        cspec = cp.SLIDER_BY_KEY["capsule_size"]
+        # 拖到 0.80（自动进入仅图标模式）
+        frac80 = (0.80 - cspec["min"]) / (cspec["max"] - cspec["min"])
+        x80 = cp.SLIDER_X0 + int(round((cp.SLIDER_X1 - cp.SLIDER_X0) * frac80))
         panel.on_mouse(cv2.EVENT_LBUTTONDOWN, x80, row["track_y"], 1, None)
         panel.on_mouse(cv2.EVENT_LBUTTONUP, x80, row["track_y"], 0, None)
         check("T2c", "拖动胶囊大小滑块生效并保存",
@@ -121,6 +126,12 @@ def main():
               f"size={settings.get('capsule_size')}")
         img2 = panel.render(force=True)
         check("T2d", "大小变化后面板重绘", img2.shape == img.shape and not (img2 == img).all())
+        # 拖到最左：最小 0.35×，可缩到约 32px 的圆形小胶囊
+        panel.on_mouse(cv2.EVENT_LBUTTONDOWN, cp.SLIDER_X0 - 10, row["track_y"], 1, None)
+        panel.on_mouse(cv2.EVENT_LBUTTONUP, cp.SLIDER_X0 - 10, row["track_y"], 0, None)
+        check("T2d2", "滑块可拖到最小 0.35×",
+              abs(settings.get("capsule_size") - 0.35) < 1e-9,
+              f"size={settings.get('capsule_size')}")
         panel.on_mouse(cv2.EVENT_LBUTTONDOWN, (sw[0] + sw[2]) // 2, (sw[1] + sw[3]) // 2, 1, None)
         panel.on_mouse(cv2.EVENT_LBUTTONUP, (sw[0] + sw[2]) // 2, (sw[1] + sw[3]) // 2, 0, None)
         check("T2e", "再次点击关闭悬浮胶囊", settings.get("capsule_enabled") is False)
@@ -136,12 +147,16 @@ def main():
         full2 = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 1.0, cache)
         small = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 0.80, cache)
         tiny = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 0.65, cache)
+        minimum = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 0.35, cache)
+        below_min = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 0.01, cache)
         large = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 1.40, cache)
         check("T3b", "全尺寸胶囊为横向胶囊形",
               full.width > full.height and full.height > small.height, f"{full.size} / small={small.size}")
-        check("T3c", "小尺寸自动切换为只显示图标的圆形胶囊",
-              small.width == small.height and tiny.width == tiny.height and tiny.width < small.width,
-              f"small={small.size} tiny={tiny.size}")
+        check("T3c", "小尺寸自动切换为只显示图标的圆形胶囊，最小 32px",
+              small.width == small.height and tiny.width == tiny.height and minimum.width == minimum.height
+              and minimum.width < tiny.width < small.width and minimum.width <= 36
+              and below_min.size == minimum.size,
+              f"small={small.size} tiny={tiny.size} min={minimum.size}")
         check("T3d", "大尺寸放大", large.width > full.width and large.height > full.height,
               f"large={large.size}")
         check("T3e", "渲染有透明背景与不透明主体",
