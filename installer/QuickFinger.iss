@@ -44,7 +44,8 @@ RestartApplications=no
 ShowLanguageDialog=no
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 随仓库附带语言文件：GitHub Actions 预装的 Inno Setup 6.7.1 默认不含简体中文翻译
+Name: "chinesesimplified"; MessagesFile: "installer\ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce

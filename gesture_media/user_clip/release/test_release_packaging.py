@@ -118,12 +118,13 @@ def main():
               "SetupIconFile=mediapipe_demo\\assets\\tray_icon.ico",
               "WizardImageFile=installer\\assets\\wizard-large.bmp",
               "WizardSmallImageFile=installer\\assets\\wizard-small.bmp",
-              "ChineseSimplified.isl",
+              "MessagesFile: \"installer\\ChineseSimplified.isl\"",
               "desktopicon",
               "DestName: \"{#MyAppExeName}\"",
               "卸载 {#MyAppName}",
               "postinstall skipifsilent",
-          )))
+          ))
+          and os.path.exists(os.path.join(REPO, "installer", "ChineseSimplified.isl")))
     large_path = os.path.join(REPO, "installer", "assets", "wizard-large.bmp")
     small_path = os.path.join(REPO, "installer", "assets", "wizard-small.bmp")
     ok_imgs = False
