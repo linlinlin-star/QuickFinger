@@ -2087,6 +2087,13 @@ def run(args):
     panel_visible = bool(want_panel and panel is not None)
     preview_pinned = False
     panel_pinned = False
+    # 是否已经由 cv2.imshow 真正创建过窗口：用于先检测“点 X 关闭”再决定是否渲染，
+    # 避免窗口已关闭时仍多渲染一帧（甚至被 imshow 重新建出来）。
+    preview_window_live = False
+    panel_window_live = False
+    # 仅在窗口真正可见时才渲染/绘制（写入统计，便于验证后台没有空转渲染）
+    preview_render_frames = 0
+    panel_render_frames = 0
     needs_position = bool(preview_visible or panel_visible)
     tray_state = None
     tray = None
@@ -2158,6 +2165,33 @@ def run(args):
     t_loop0 = time.perf_counter()
     try:
         while True:
+            # ---- 同步用户直接点窗口 X 关闭的状态 ----
+            # 先检测窗口是否仍在，再决定本帧要不要渲染预览/面板；
+            # 关闭后立即把 visible 置 False，后续帧不会继续绘制，也不会把窗口重新显示出来。
+            if show:
+                if (preview_visible and preview_window_live
+                        and not _window_exists(PREVIEW_TITLE)):
+                    preview_visible = False
+                    preview_pinned = False
+                    preview_window_live = False
+                    try:
+                        cv2.destroyWindow(PREVIEW_TITLE)
+                    except Exception:
+                        pass
+                    if tray_state is not None:
+                        tray_state.set_preview_visible(False)
+                if (panel is not None and panel_visible and panel_window_live
+                        and not _window_exists(PANEL_TITLE)):
+                    panel_visible = False
+                    panel_pinned = False
+                    panel_window_live = False
+                    try:
+                        cv2.destroyWindow(PANEL_TITLE)
+                    except Exception:
+                        pass
+                    if tray_state is not None:
+                        tray_state.set_panel_visible(False)
+
             # ---- 托盘菜单动作（主线程统一开关窗口/退出） ----
             if tray is not None:
                 quit_now = False
@@ -2173,22 +2207,26 @@ def run(args):
                                 panel.open_window()
                                 panel.render(force=True)
                                 panel_pinned = False
+                                panel_window_live = False   # 等本帧 imshow 后再标记为已显示
                                 needs_position = True
                             except Exception as exc:
                                 print("PANEL  -> 控制面板显示失败：", exc)
                                 panel_visible = False
+                                panel_window_live = False
                         else:
                             try:
                                 cv2.destroyWindow(PANEL_TITLE)
                             except Exception:
                                 pass
                             panel_pinned = False
+                            panel_window_live = False
                         if tray_state is not None:
                             tray_state.set_panel_visible(panel_visible)
                     elif action == "toggle_preview":
                         preview_visible = not preview_visible
                         if preview_visible:
                             preview_pinned = False
+                            preview_window_live = False   # 等本帧 imshow 后再标记为已显示
                             needs_position = True
                         else:
                             try:
@@ -2196,6 +2234,7 @@ def run(args):
                             except Exception:
                                 pass
                             preview_pinned = False
+                            preview_window_live = False
                         if tray_state is not None:
                             tray_state.set_preview_visible(preview_visible)
                 if quit_now:
@@ -2341,7 +2380,13 @@ def run(args):
                       flush=True)
 
             frame_out = None
-            if preview_visible or raw_path:
+            if preview_visible:
+                # 实时预览可见时才绘制预览帧；预览未打开时完全不调用 annotate_dynamic
+                frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
+                                             fps_ema, last_latency, args.control)
+                preview_render_frames += 1
+            elif raw_path:
+                # 仅当用户显式要求保存标注视频时才渲染输出帧（与预览窗口无关）
                 frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
                                              fps_ema, last_latency, args.control)
 
@@ -2356,8 +2401,11 @@ def run(args):
             if show:
                 if preview_visible and frame_out is not None:
                     cv2.imshow(PREVIEW_TITLE, frame_out)
+                    preview_window_live = True
                 if panel is not None and panel_visible:
                     cv2.imshow(PANEL_TITLE, panel.render())
+                    panel_window_live = True
+                    panel_render_frames += 1
                 active_windows = bool(preview_visible or (panel is not None and panel_visible))
                 if active_windows:
                     if needs_position:
@@ -2385,37 +2433,21 @@ def run(args):
                                 panel.open_window()
                                 panel.render(force=True)
                                 panel_pinned = False
+                                panel_window_live = False
                                 needs_position = True
                             except Exception as exc:
                                 print("PANEL  -> 显示失败：", exc)
                                 panel_visible = False
+                                panel_window_live = False
                         else:
                             try:
                                 cv2.destroyWindow(PANEL_TITLE)
                             except Exception:
                                 pass
                             panel_pinned = False
+                            panel_window_live = False
                         if tray_state is not None:
                             tray_state.set_panel_visible(panel_visible)
-                    # 用户直接点窗口右上角关闭时同步托盘菜单状态
-                    if preview_visible and not _window_exists(PREVIEW_TITLE):
-                        preview_visible = False
-                        preview_pinned = False
-                        try:
-                            cv2.destroyWindow(PREVIEW_TITLE)
-                        except Exception:
-                            pass
-                        if tray_state is not None:
-                            tray_state.set_preview_visible(False)
-                    if panel_visible and not _window_exists(PANEL_TITLE):
-                        panel_visible = False
-                        panel_pinned = False
-                        try:
-                            cv2.destroyWindow(PANEL_TITLE)
-                        except Exception:
-                            pass
-                        if tray_state is not None:
-                            tray_state.set_panel_visible(False)
 
             frame_idx += 1
             if is_camera and args.duration and (time.perf_counter() - start) >= args.duration:
@@ -2490,8 +2522,10 @@ def run(args):
         "controller": controller.summary(),
         "personal_tuning": tuner.summary(),
         "panel_settings": settings.as_dict(),
-        "panel": {"available": bool(panel is not None), "visible": bool(panel_visible)},
-        "preview": {"visible": bool(preview_visible)},
+        "panel": {"available": bool(panel is not None), "visible": bool(panel_visible),
+                  "frames_rendered": int(panel_render_frames)},
+        "preview": {"visible": bool(preview_visible),
+                    "frames_rendered": int(preview_render_frames)},
         "tray": {"enabled": bool(tray_started)},
         "capsule": {
             "enabled": bool(settings.get("capsule_enabled")),
