@@ -1843,7 +1843,7 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
 # 主流程
 # ---------------------------------------------------------------------------
 
-PREVIEW_TITLE = "MediaPipe Dynamic Gesture Control (LIVE_STREAM)"
+PREVIEW_TITLE = "QuickFinger"
 
 # 悬浮胶囊：当前手势图标 / 操作名称 / 长按进度（None 表示不显示光圈）
 CAPSULE_HOLD_INFO = {
