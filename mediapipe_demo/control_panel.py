@@ -13,7 +13,9 @@ from PIL import Image, ImageDraw
 
 import run_stream as rs
 
-PANEL_TITLE = "QuickFinger 控制面板"
+# 注：OpenCV Win32 窗口标题按 ANSI 写入，中文会显示乱码且导致 FindWindowW 匹配失败，
+# 因此窗口标题统一用 ASCII；界面内部文字仍为中文。
+PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 500
 PANEL_H = 940
 CARD_X = 12

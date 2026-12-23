@@ -61,8 +61,9 @@ from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
 import run_stream as rs
-from control_panel import ControlPanel, PANEL_TITLE, PANEL_W, UserSettings
+from control_panel import ControlPanel, PANEL_TITLE, PANEL_W, PANEL_H, UserSettings
 from personal_adapt import VictoryPersonalTuner
+from tray_app import TrayApp, TrayState
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(ROOT, "assets")
@@ -1870,6 +1871,47 @@ def _pin_preview_topmost():
     _pin_window_topmost(PREVIEW_TITLE)
 
 
+def _window_exists(title: str) -> bool:
+    """判断指定标题的 OpenCV 窗口当前是否存在（用于同步托盘菜单状态）。"""
+    if os.name == "nt":
+        try:
+            u = ctypes.windll.user32
+            u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            u.FindWindowW.restype = wintypes.HWND
+            return bool(u.FindWindowW(None, title))
+        except Exception:
+            pass
+    try:
+        return cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) >= 1
+    except Exception:
+        return False
+
+
+def _position_windows(preview_visible: bool, panel_visible: bool,
+                      preview_w: int, screen_w: int, screen_h: int):
+    """按当前可见窗口排版并置顶（预览在左，控制面板在右/居中）。"""
+    px, py = 36, 70
+    if preview_visible:
+        try:
+            cv2.moveWindow(PREVIEW_TITLE, px, py)
+        except Exception:
+            pass
+        _pin_preview_topmost()
+    if panel_visible:
+        panel_y = max(16, min(py, screen_h - PANEL_H - 50))
+        if preview_visible:
+            panel_x = px + int(preview_w) + 28
+            if panel_x + PANEL_W > screen_w - 12:
+                panel_x = max(12, screen_w - PANEL_W - 16)
+        else:
+            panel_x = max(12, (screen_w - PANEL_W) // 2)
+        try:
+            cv2.moveWindow(PANEL_TITLE, panel_x, panel_y)
+        except Exception:
+            pass
+        _pin_window_topmost(PANEL_TITLE)
+
+
 def run(args):
     src = args.source
     is_camera = src.isdigit()
@@ -1964,19 +2006,63 @@ def run(args):
     show = not args.no_show
     if show:
         _enable_dpi_awareness()
-    # 控制面板：显式 --panel 强制显示；摄像头模式默认显示（--no-panel 关闭）；离线视频默认不显示
-    want_panel = bool(show and (getattr(args, "panel", False)
-                                or (is_camera and not getattr(args, "no_panel", False))))
-    panel = ControlPanel(controller, settings, tuner, control_enabled=args.control) if want_panel else None
-    panel_visible = False
+
+    # 系统托盘：摄像头模式默认“只驻留托盘、桌面不弹任何窗口”；离线视频默认保持旧行为
+    args_tray = bool(getattr(args, "tray", False))
+    args_no_tray = bool(getattr(args, "no_tray", False))
+    tray_enabled = bool(show and not args_no_tray and os.name == "nt"
+                        and (is_camera or args_tray))
+    if tray_enabled:
+        # 托盘模式下启动时桌面不显示任何窗口；可用 --panel / --preview 显式指定初始显示
+        preview_visible = bool(getattr(args, "preview", False))
+        want_panel = bool(getattr(args, "panel", False) and not getattr(args, "no_panel", False))
+    else:
+        preview_visible = bool(show)
+        # 旧窗口行为：显式 --panel 或摄像头模式默认显示控制面板；离线视频默认不显示
+        want_panel = bool(show and (getattr(args, "panel", False)
+                                    or (is_camera and not getattr(args, "no_panel", False))))
+
+    panel = ControlPanel(controller, settings, tuner, control_enabled=args.control) if show else None
+    panel_visible = bool(want_panel and panel is not None)
+    preview_pinned = False
     panel_pinned = False
-    if panel is not None:
+    needs_position = bool(preview_visible or panel_visible)
+    tray_state = None
+    tray = None
+    tray_started = False
+    if tray_enabled:
+        tray_state = TrayState(control_enabled=args.control)
+        tray_state.set_panel_visible(panel_visible)
+        tray_state.set_preview_visible(preview_visible)
+        tray = TrayApp(tray_state, icon_path=os.path.join(ASSETS, "tray_icon.ico"))
+        try:
+            tray_started = tray.start()
+        except Exception as exc:
+            print("TRAY   -> 系统托盘启动异常：", exc)
+            tray_started = False
+        if not tray_started:
+            err = getattr(tray, "error", None) if tray is not None else None
+            print("TRAY   -> 系统托盘启动失败，回退为普通窗口模式", err or "")
+            tray = None
+            tray_state = None
+            tray_enabled = False
+            # 回退：恢复与旧行为一致（显示预览；摄像头模式显示面板）
+            preview_visible = bool(show)
+            if panel is not None and not getattr(args, "no_panel", False) and (
+                    getattr(args, "panel", False) or is_camera):
+                panel_visible = True
+            needs_position = bool(preview_visible or panel_visible)
+        else:
+            print("TRAY   -> 已驻留系统托盘（右键菜单可打开设置面板 / 实时预览 / 退出）")
+    if panel is not None and panel_visible:
         try:
             panel.open_window()
-            panel_visible = True
+            panel.render(force=True)
         except Exception as exc:
             print("PANEL  -> 控制面板打开失败：", exc)
-            panel = None
+            panel_visible = False
+            if tray_state is not None:
+                tray_state.set_panel_visible(False)
     frame_idx = 0
     last_ts = -1
     last_latency = 0.0
@@ -1989,7 +2075,8 @@ def run(args):
           f"screen={backend.screen_w}x{backend.screen_h} | fps={out_fps:.1f} | "
           f"fallback={'OFF' if args.no_detect_fallback else 'ON'} | "
           f"zoom_gate={'OFF' if not controller.STATIC_ZOOM_GATE else 'ON'} | "
-          f"five_pinch={'OFF' if not controller.FIVE_PINCH_ENABLED else 'ON'} | save={save_path}")
+          f"five_pinch={'OFF' if not controller.FIVE_PINCH_ENABLED else 'ON'} | "
+          f"tray={'ON' if tray_started else 'OFF'} | save={save_path}")
 
     t_loop0 = None
     t_loop1 = None
@@ -2003,6 +2090,49 @@ def run(args):
     t_loop0 = time.perf_counter()
     try:
         while True:
+            # ---- 托盘菜单动作（主线程统一开关窗口/退出） ----
+            if tray is not None:
+                quit_now = False
+                for action in tray.poll_actions():
+                    if action == "quit":
+                        quit_now = True
+                    elif action == "toggle_panel":
+                        if panel is None:
+                            continue
+                        panel_visible = not panel_visible
+                        if panel_visible:
+                            try:
+                                panel.open_window()
+                                panel.render(force=True)
+                                panel_pinned = False
+                                needs_position = True
+                            except Exception as exc:
+                                print("PANEL  -> 控制面板显示失败：", exc)
+                                panel_visible = False
+                        else:
+                            try:
+                                cv2.destroyWindow(PANEL_TITLE)
+                            except Exception:
+                                pass
+                            panel_pinned = False
+                        if tray_state is not None:
+                            tray_state.set_panel_visible(panel_visible)
+                    elif action == "toggle_preview":
+                        preview_visible = not preview_visible
+                        if preview_visible:
+                            preview_pinned = False
+                            needs_position = True
+                        else:
+                            try:
+                                cv2.destroyWindow(PREVIEW_TITLE)
+                            except Exception:
+                                pass
+                            preview_pinned = False
+                        if tray_state is not None:
+                            tray_state.set_preview_visible(preview_visible)
+                if quit_now:
+                    break
+
             ok, frame = cap.read()
             if not ok:
                 break
@@ -2110,8 +2240,10 @@ def run(args):
                       + " ".join(f"{k}={float(m.get(k, 0.0)):.3f}" for k in keys) + pos_txt + g_txt,
                       flush=True)
 
-            frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
-                                         fps_ema, last_latency, args.control)
+            frame_out = None
+            if preview_visible or raw_path:
+                frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
+                                             fps_ema, last_latency, args.control)
 
             if raw_path:
                 if writer is None:
@@ -2122,48 +2254,68 @@ def run(args):
                 writer.write(frame_out)
 
             if show:
-                cv2.imshow(PREVIEW_TITLE, frame_out)
+                if preview_visible and frame_out is not None:
+                    cv2.imshow(PREVIEW_TITLE, frame_out)
                 if panel is not None and panel_visible:
                     cv2.imshow(PANEL_TITLE, panel.render())
-                if frame_idx == 0:
-                    _pin_preview_topmost()
-                    if panel is not None and panel_visible:
+                active_windows = bool(preview_visible or (panel is not None and panel_visible))
+                if active_windows:
+                    if needs_position:
                         sw, sh = get_screen_size()
-                        px, py = 36, 70
                         pw = int(out_size[0]) if out_size else args.max_width
-                        panel_x = px + pw + 28
-                        if panel_x + PANEL_W > sw - 12:
-                            panel_x = max(12, sw - PANEL_W - 16)
+                        _position_windows(preview_visible, panel is not None and panel_visible,
+                                          pw, sw, sh)
+                        needs_position = False
+                        preview_pinned = bool(preview_visible)
+                        panel_pinned = bool(panel is not None and panel_visible)
+                    else:
+                        if preview_visible and not preview_pinned:
+                            _pin_preview_topmost()
+                            preview_pinned = True
+                        if panel is not None and panel_visible and not panel_pinned:
+                            _pin_window_topmost(PANEL_TITLE)
+                            panel_pinned = True
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        break
+                    if key in (ord("c"), ord("C")) and panel is not None:
+                        panel_visible = not panel_visible
+                        if panel_visible:
+                            try:
+                                panel.open_window()
+                                panel.render(force=True)
+                                panel_pinned = False
+                                needs_position = True
+                            except Exception as exc:
+                                print("PANEL  -> 显示失败：", exc)
+                                panel_visible = False
+                        else:
+                            try:
+                                cv2.destroyWindow(PANEL_TITLE)
+                            except Exception:
+                                pass
+                            panel_pinned = False
+                        if tray_state is not None:
+                            tray_state.set_panel_visible(panel_visible)
+                    # 用户直接点窗口右上角关闭时同步托盘菜单状态
+                    if preview_visible and not _window_exists(PREVIEW_TITLE):
+                        preview_visible = False
+                        preview_pinned = False
                         try:
-                            cv2.moveWindow(PREVIEW_TITLE, px, py)
-                            cv2.moveWindow(PANEL_TITLE, panel_x, py)
+                            cv2.destroyWindow(PREVIEW_TITLE)
                         except Exception:
                             pass
-                        _pin_window_topmost(PANEL_TITLE)
-                        panel_pinned = True
-                elif panel is not None and panel_visible and not panel_pinned:
-                    _pin_window_topmost(PANEL_TITLE)
-                    panel_pinned = True
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
-                    break
-                if key in (ord("c"), ord("C")) and panel is not None:
-                    panel_visible = not panel_visible
-                    if panel_visible:
-                        try:
-                            panel.open_window()
-                            panel.render(force=True)
-                            panel_pinned = False
-                        except Exception as exc:
-                            print("PANEL  -> 显示失败：", exc)
-                            panel = None
-                            panel_visible = False
-                    else:
+                        if tray_state is not None:
+                            tray_state.set_preview_visible(False)
+                    if panel_visible and not _window_exists(PANEL_TITLE):
+                        panel_visible = False
+                        panel_pinned = False
                         try:
                             cv2.destroyWindow(PANEL_TITLE)
                         except Exception:
                             pass
-                        panel_pinned = False
+                        if tray_state is not None:
+                            tray_state.set_panel_visible(False)
 
             frame_idx += 1
             if is_camera and args.duration and (time.perf_counter() - start) >= args.duration:
@@ -2178,6 +2330,11 @@ def run(args):
             tuner.save_if_dirty()
         except Exception:
             pass
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
         backend.cleanup()
         cap.release()
         if writer is not None:
@@ -2220,7 +2377,9 @@ def run(args):
         "controller": controller.summary(),
         "personal_tuning": tuner.summary(),
         "panel_settings": settings.as_dict(),
-        "panel": {"shown": bool(panel is not None), "visible": bool(panel_visible)},
+        "panel": {"available": bool(panel is not None), "visible": bool(panel_visible)},
+        "preview": {"visible": bool(preview_visible)},
+        "tray": {"enabled": bool(tray_started)},
         "action_log": controller.action_log,
         "detect_fallback": ({"enabled": True, **fallback.summary()} if fallback is not None
                             else {"enabled": False}),
@@ -2235,8 +2394,12 @@ def run(args):
     if save_path:
         print("OUTPUT ->", save_path)
     import sys
-    sys.stdout.flush()
-    sys.stderr.flush()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
     os._exit(0)
 
 
@@ -2262,12 +2425,18 @@ def main():
     p.add_argument("--no-adaptive", action="store_true",
                    help="关闭个人化自适应（不加载/不学习个人 Victory 几何阈值）")
     p.add_argument("--panel", action="store_true",
-                   help="显示 QuickFinger 控制面板（摄像头模式默认显示；离线视频需显式指定）")
+                   help="启动时打开控制面板（托盘模式下默认隐藏，可从托盘菜单打开）")
     p.add_argument("--no-panel", action="store_true",
-                   help="不显示 QuickFinger 控制面板（摄像头模式默认显示）")
+                   help="不显示控制面板（非托盘摄像头模式下关闭默认面板）")
+    p.add_argument("--preview", action="store_true",
+                   help="托盘模式下启动时显示实时预览窗口（默认隐藏，可从托盘菜单打开）")
+    p.add_argument("--tray", action="store_true",
+                   help="强制使用系统托盘模式（默认摄像头模式启用：启动只显示托盘，桌面不弹窗口）")
+    p.add_argument("--no-tray", action="store_true",
+                   help="不使用系统托盘（摄像头模式恢复启动即显示预览/面板的旧行为）")
     p.add_argument("--save", default=None, help="保存标注后的视频路径")
     p.add_argument("--no-save", action="store_true")
-    p.add_argument("--no-show", action="store_true", help="不弹出预览窗口")
+    p.add_argument("--no-show", action="store_true", help="不显示任何窗口，也不启用系统托盘（离线测试/无界面模式）")
     p.add_argument("--fast", action="store_true", help="视频文件模式不按真实时间节流")
     p.add_argument("--debug-metrics", action="store_true",
                    help="终端打印每帧手部几何指标，便于实机调阈值")
@@ -2288,6 +2457,11 @@ if __name__ == "__main__":
         main()
     except Exception:
         traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()
+            if sys.stderr is not None:
+                sys.stderr.flush()
+        except Exception:
+            pass
         os._exit(1)
