@@ -18,7 +18,7 @@ from updater import display_version, get_current_version
 # 因此窗口标题统一用 ASCII；界面内部文字仍为中文。
 PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 500
-PANEL_H = 1200
+PANEL_H = 1360
 PAD_X = 24
 SLIDER_X0 = 28
 SLIDER_X1 = PANEL_W - 28
@@ -50,11 +50,13 @@ DEFAULT_SETTINGS = {
     "swipe_repeat_s": 0.18,
     "swipe_min_dist": 0.10,
     "click_cooldown_s": 0.35,
-    "zoom_repeat_s": 0.16,
+    "volume_speed": 1.00,
+    "brightness_speed": 1.00,
+    "zoom_speed": 1.00,
+    "volume_invert": False,
     "win_tab_hold_s": 3.0,
     "win_d_hold_s": 3.0,
     "five_pinch_enabled": True,
-    "zoom_gate_enabled": True,
     "capsule_enabled": False,
     "capsule_size": 1.00,
     "capsule_x": -1,
@@ -69,13 +71,15 @@ SETTING_LIMITS = {
     "swipe_repeat_s": (0.08, 0.40),
     "swipe_min_dist": (0.05, 0.25),
     "click_cooldown_s": (0.15, 1.20),
-    "zoom_repeat_s": (0.08, 0.40),
+    "volume_speed": (0.25, 3.00),
+    "brightness_speed": (0.25, 3.00),
+    "zoom_speed": (0.25, 3.00),
     "win_tab_hold_s": (1.0, 5.0),
     "win_d_hold_s": (1.0, 5.0),
     "capsule_size": (CAPSULE_MIN_SCALE, CAPSULE_MAX_SCALE),
 }
 INT_KEYS = {"swipe_steps"}
-BOOL_KEYS = {"five_pinch_enabled", "zoom_gate_enabled", "capsule_enabled"}
+BOOL_KEYS = {"five_pinch_enabled", "volume_invert", "capsule_enabled"}
 POS_KEYS = {"capsule_x", "capsule_y"}   # 悬浮胶囊上次拖动位置（-1 表示自动放在右上角）
 
 
@@ -173,12 +177,16 @@ SLIDERS = [
      "decimals": 3, "fmt": "{:.3f}"},
     {"key": "click_cooldown_s", "label": "点击冷却", "min": 0.15, "max": 1.20, "step": 0.05,
      "decimals": 2, "fmt": "{:.2f} s"},
-    {"key": "zoom_repeat_s", "label": "缩放间隔", "min": 0.08, "max": 0.40, "step": 0.01,
-     "decimals": 2, "fmt": "{:.2f} s"},
     {"key": "win_tab_hold_s", "label": "任务视图（张开手掌）", "min": 1.0, "max": 5.0, "step": 0.25,
      "decimals": 2, "fmt": "{:.2f} s"},
     {"key": "win_d_hold_s", "label": "显示桌面（握拳）", "min": 1.0, "max": 5.0, "step": 0.25,
      "decimals": 2, "fmt": "{:.2f} s"},
+    {"key": "volume_speed", "label": "音量变化速度", "min": 0.25, "max": 3.00, "step": 0.05,
+     "decimals": 2, "fmt": "{:.2f}×"},
+    {"key": "brightness_speed", "label": "亮度变化速度", "min": 0.25, "max": 3.00, "step": 0.05,
+     "decimals": 2, "fmt": "{:.2f}×"},
+    {"key": "zoom_speed", "label": "缩放变化速度", "min": 0.25, "max": 3.00, "step": 0.05,
+     "decimals": 2, "fmt": "{:.2f}×"},
     {"key": "capsule_size", "label": "胶囊大小", "min": CAPSULE_MIN_SCALE, "max": CAPSULE_MAX_SCALE,
      "step": 0.05, "decimals": 2, "fmt": "{:.2f}×"},
 ]
@@ -187,7 +195,7 @@ SLIDER_BY_KEY = {s["key"]: s for s in SLIDERS}
 SECTIONS = [
     ("鼠标指针", ["gain", "smooth", "deadzone"]),
     ("滚动手势", ["swipe_steps", "swipe_repeat_s", "swipe_min_dist"]),
-    ("点击与缩放", ["click_cooldown_s", "zoom_repeat_s"]),
+    ("点击与触发", ["click_cooldown_s"]),
     ("长按触发", ["win_tab_hold_s", "win_d_hold_s"]),
 ]
 
@@ -231,12 +239,28 @@ class ControlPanel:
             self._section_boxes.append((y0, y, title, keys))
             y += 10
 
+        # 音量/亮度/缩放调节（标题行右侧“开合反转”开关 + 三条独立速度滑块）
+        vy = y
+        y += SECTION_TITLE_H
+        self._volume_switch_rect = (PAD_X + 406, vy + 2, PAD_X + 452, vy + 28)
+        row_y = y + 8
+        for key in ("volume_speed", "brightness_speed", "zoom_speed"):
+            self._slider_rows[key] = {
+                "top": row_y,
+                "bottom": row_y + ROW_H - 4,
+                "track_y": row_y + 30,
+                "rect": (16, row_y - 2, PANEL_W - 16, row_y + ROW_H - 4),
+            }
+            row_y += ROW_H
+        y += 3 * ROW_H + 8
+        self._volume_box = (vy, y)
+        y += 10
+
         # 手势开关（同一行两列，右侧对齐开关）
         ty0 = y
         y += SECTION_TITLE_H
         self._toggle_rects = {
             "five_pinch_enabled": (PAD_X + 148, y + 3, PAD_X + 194, y + 29),
-            "zoom_gate_enabled": (PAD_X + 406, y + 3, PAD_X + 452, y + 29),
         }
         y += TOGGLE_ROW_H + 8
         self._toggles_box = (ty0, y)
@@ -297,8 +321,20 @@ class ControlPanel:
             c.swipe_min_dist_h = max(c.SWIPE_MIN_DIST_H, c.swipe_min_dist * 1.6)
         elif key == "click_cooldown_s":
             c.CLICK_COOLDOWN_S = float(value)
-        elif key == "zoom_repeat_s":
-            c.ZOOM_REPEAT_S = float(value)
+        elif key == "volume_speed":
+            speed = max(0.1, float(value))
+            c.VOLUME_SPEED = speed
+            c.VOLUME_TICK_INTERVAL = c.VOLUME_TICK_INTERVAL_BASE / speed
+        elif key == "brightness_speed":
+            speed = max(0.1, float(value))
+            c.BRIGHTNESS_SPEED = speed
+            c.BRIGHTNESS_TICK_INTERVAL = c.BRIGHTNESS_TICK_INTERVAL_BASE / speed
+        elif key == "zoom_speed":
+            speed = max(0.1, float(value))
+            c.ZOOM_SPEED = speed
+            c.ZOOM_TICK_INTERVAL = c.ZOOM_TICK_INTERVAL_BASE / speed
+        elif key == "volume_invert":
+            c.VOLUME_INVERT = bool(value)
         elif key == "win_tab_hold_s":
             c.OPEN_PALM_HOLD_S = float(value)
         elif key == "win_d_hold_s":
@@ -311,10 +347,6 @@ class ControlPanel:
             c.FIVE_PINCH_ENABLED = bool(value)
             if not c.FIVE_PINCH_ENABLED and getattr(c, "_drag_active", False):
                 c._stop_drag(c.clock, "disabled")
-        elif key == "zoom_gate_enabled":
-            c.STATIC_ZOOM_GATE = bool(value)
-            if not c.STATIC_ZOOM_GATE and getattr(c, "_zoom_active", None) is not None:
-                c._stop_zoom(c.clock, "disabled")
 
     def apply_all(self):
         for spec in SLIDERS:
@@ -340,6 +372,9 @@ class ControlPanel:
                 if self._inside(x, y, self._pad_rect(rect, 6)):
                     self._toggle(key)
                     return
+            if self._inside(x, y, self._pad_rect(self._volume_switch_rect, 6)):
+                self._toggle("volume_invert")
+                return
             if self._inside(x, y, self._pad_rect(self._capsule_switch_rect, 6)):
                 self._toggle("capsule_enabled")
                 return
@@ -615,12 +650,29 @@ class ControlPanel:
                 self._draw_slider_control(d, key, val)
             self._draw_section_rule(d, y1)
 
-        # ---- 手势开关（扁平两列） ----
+        # ---- 音量 / 亮度 / 缩放调节（共用“开合反转”开关 + 三条独立速度滑块，无卡片） ----
+        y0, y1 = self._volume_box
+        self._draw_section_header(d, y0, "音量 / 亮度 / 缩放调节")
+        vol_invert = bool(self.settings.get("volume_invert"))
+        vf = rs.font(rs.FONT_REG, 15)
+        self._right_text(d, self._volume_switch_rect[0] - 12, y0 + 3, "开合反转", vf,
+                         TEXT_SOFT if vol_invert else MUTED)
+        self._draw_switch(d, self._volume_switch_rect, vol_invert)
+        for key in ("volume_speed", "brightness_speed", "zoom_speed"):
+            spec = SLIDER_BY_KEY[key]
+            row = self._slider_rows[key]
+            val = self._display_value(key)
+            d.text((PAD_X + 8, row["top"] + 2), spec["label"], font=vf, fill=TEXT_SOFT)
+            self._right_text(d, SLIDER_X1, row["top"] + 2, self._format_value(spec, val),
+                             rs.font(rs.FONT_BOLD, 15), TEXT)
+            self._draw_slider_control(d, key, val)
+        self._draw_section_rule(d, y1)
+
+        # ---- 手势开关（扁平） ----
         y0, y1 = self._toggles_box
         self._draw_section_header(d, y0, "手势开关")
         for key, label, label_x in (
-                ("five_pinch_enabled", "五指捏合拖动", PAD_X + 8),
-                ("zoom_gate_enabled", "缩放几何校验", PAD_X + 246)):
+                ("five_pinch_enabled", "五指捏合拖动", PAD_X + 8),):
             on = bool(self.settings.get(key))
             rect = self._toggle_rects[key]
             d.text((label_x, rect[1] + 2), label, font=rs.font(rs.FONT_REG, 15),

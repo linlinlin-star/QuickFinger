@@ -10,15 +10,21 @@
    - 向上保持=持续向上滚动，向下=向下滚动，向左=向左滚动，向右=向右滚动；
    - 保持不动时每 0.18s 连续滚动 3 格；手回到起始位置附近即停止，换方向按住即换向。
 
-3) 内置静态手势（只在动态手势空闲时生效，内置分类置信度去抖 2 帧）
-   - 点赞 Thumb_Up    按住连续放大（Ctrl + 滚轮↑，进入瞬间先放大 1 档，之后每 0.16s 一档）
-   - 倒赞 Thumb_Down  按住连续缩小（Ctrl + 滚轮↓，节奏同上）
+3) 静态手势（只在动态手势空闲时生效；内置分类去抖 2 帧，竖中指/六手势用关键点几何自研）
    - 剪刀手 Victory   左键单击（同一保持期内不连点，冷却 0.35s）
    - 我爱你 ILoveYou   右键单击（同样不连点，与剪刀手共用 0.35s 冷却）
+   - 点赞 Thumb_Up     左键双击（带拇指伸直/四指蜷起几何校验，一次保持只双击一次）
    - 张开手掌 Open_Palm  按住设定时长（默认 3 秒）= Win+Tab（任务视图：展示后台所有窗口 / 任务）
    - 握拳 Closed_Fist   按住设定时长（默认 3 秒）= Win+D（显示桌面；再按一次恢复），两个动作时长可分别调整，长按期间 HUD 该行有进度条，满格触发一次
-   - 放大/缩小每帧额外做关键点几何校验（拇指伸直 + 四指蜷起 + 拇指尖与食指分开 + 朝向一致），
-     连续 3 帧不成立立即退出：手势停下/放松后内置分类若还残留旧标签或闪烁，也不会继续缩放。
+   - 单指朝上 Pointing_Up  按住 1 秒 = 开启/退出“音量模式”。音量模式下鼠标指针/点击/滚动全部暂停，
+     先捏住拇指+食指激活，之后保持捏住=音量持续减、拉开拇指食指=音量持续加（不需要反复开合）；
+     再次长按单指朝上退出，避免与捏合移动鼠标冲突。
+   - 竖起中指 Middle_Up（内置分类没有该类，关键点几何自研）按住 1 秒 = 开启/退出“亮度模式”。
+     亮度调节方式与音量完全一致：先捏住拇指+食指激活，保持捏住=亮度持续减、拉开=亮度持续加、
+     中间距离停止；模式内鼠标手势全部暂停。亮度通过 WMI（优先活动显示器）或 DDC/CI 控制。
+   - 六手势 Six_Up（拇指+小指伸出，食指/中指/无名指蜷起，关键点几何自研）按住 1 秒 = 开启/退出“缩放模式”。
+     缩放调节方式与音量完全一致：先捏住拇指+食指激活，保持捏住=持续缩小、拉开=持续放大、中间停止；
+     每格通过 Ctrl+滚轮发给指针所在窗口。音量、亮度、缩放的变化速度在控制面板分别可调。
 
 3.5) 五指捏合（拇指+其余四指指尖全部聚拢，内置分类没有这一类 → 关键点几何自研判定）
    - 捏住不放 = 左键按住：五指指尖聚拢成一团即按下左键，光标以五指尖质心跟随手移动（拖动选取），
@@ -50,7 +56,9 @@ import json
 import math
 import os
 import statistics
+import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 
@@ -142,6 +150,9 @@ class DryRunBackend:
     def left_click(self):
         self.counts["left_click"] += 1
 
+    def double_click(self):
+        self.counts["double_click"] += 1
+
     def right_click(self):
         self.counts["right_click"] += 1
 
@@ -150,6 +161,9 @@ class DryRunBackend:
 
     def win_d(self):
         self.counts["win_d"] += 1
+
+    def win_h(self):
+        self.counts["win_h"] += 1
 
     def left_down(self):
         if not self.left_down_active:
@@ -161,11 +175,356 @@ class DryRunBackend:
             self.left_down_active = False
             self.counts["left_up"] += 1
 
-    def zoom(self, direction: int):
-        self.counts["zoom_in" if direction > 0 else "zoom_out"] += 1
+    def zoom(self, direction: int, repeat: int = 1):
+        key = "zoom_in" if direction > 0 else "zoom_out"
+        self.counts[key] += max(1, int(repeat))
+
+    def volume(self, direction: int, repeat: int = 1):
+        key = "volume_up" if direction > 0 else "volume_down"
+        self.counts[key] += max(1, int(repeat))
+
+    def brightness(self, direction: int, repeat: int = 1):
+        key = "brightness_up" if direction > 0 else "brightness_down"
+        self.counts[key] += max(1, int(repeat))
+
+    def has_brightness(self) -> bool:
+        return True
 
     def cleanup(self):
         pass
+
+
+class _PHYSICAL_MONITOR(ctypes.Structure):
+    _fields_ = [
+        ("hPhysicalMonitor", wintypes.HANDLE),
+        ("szPhysicalMonitorDescription", wintypes.WCHAR * 128),
+    ]
+
+
+class WindowsBrightnessController:
+    """Windows 屏幕亮度后端：活动屏幕是 WMI 可管的笔记本内屏时优先 WMI；否则用 DDC/CI（dxva2.dll）。
+
+    - WMI 写入通过一个常驻 PowerShell 进程逐行执行（单次约 15ms，避免每次重启 PowerShell 的 0.4s 延迟）；
+    - 只在后台线程里合并写入目标亮度，DDC 模式下一次写入至少间隔 0.15s，失败按 0.35s 重试，避免触发显示器 DDC 忙保护；
+    - 每次触发按 STEP_PERCENT（2%）步进，范围 0~100，钳制在显示器支持的 min/max 内。
+    """
+
+    STEP_PERCENT = 2
+    DDC_MIN_WRITE_INTERVAL = 0.15   # DDC/CI 两次写入最小间隔（秒）：太快显示器会返回失败/把 DDC 锁住
+    DDC_RETRY_INTERVAL = 0.35       # 写入失败后的重试间隔（秒），避免故障时刷请求
+
+    def __init__(self, debug: bool = False):
+        self.debug = bool(debug)
+        self._cond = threading.Condition()
+        self._target = None
+        self._seq = 0
+        self._applied_seq = 0
+        self._last_applied_target = None
+        self._stop = False
+        self._mode = None
+        self._ddc_monitors = []      # [(hPhysicalMonitor, min, max)]
+        self._ddc_arrays = []        # 保持 PHYSICAL_MONITOR 数组内存，close 时释放
+        self._wmi_proc = None        # 常驻 PowerShell（WMI 逐行执行）
+        # 优先 WMI：仅当 WMI 亮度实例对应当前活动显示器（通常是笔记本内屏）才采用；
+        # 外接显示器或 WMI 不可用时回退 DDC/CI（探测短暂失败会稍等重试一次）。
+        if not self._init_wmi():
+            if not self._init_ddc():
+                try:
+                    time.sleep(0.15)
+                except Exception:
+                    pass
+                self._init_ddc()
+        if self._mode is not None and self._target is not None:
+            self._thread = threading.Thread(target=self._worker, name="QuickFingerBrightness", daemon=True)
+            self._thread.start()
+        else:
+            self._thread = None
+        if self.debug:
+            print(f"BRIGHTDBG ready mode={self._mode} level={self._target}", flush=True)
+
+    @property
+    def available(self) -> bool:
+        return self._mode is not None and self._target is not None
+
+    @property
+    def current_percent(self):
+        return None if self._target is None else int(self._target)
+
+    # ---- 初始化 ----
+    def _init_ddc(self) -> bool:
+        try:
+            dxva2 = ctypes.windll.dxva2
+            user32 = ctypes.windll.user32
+            mon_enum_proc = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                ctypes.c_void_p, wintypes.LPARAM)
+            user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p,
+                                                   mon_enum_proc, wintypes.LPARAM]
+            user32.EnumDisplayMonitors.restype = wintypes.BOOL
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HANDLE
+            dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.restype = wintypes.BOOL
+            dxva2.GetPhysicalMonitorsFromHMONITOR.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(_PHYSICAL_MONITOR)]
+            dxva2.GetPhysicalMonitorsFromHMONITOR.restype = wintypes.BOOL
+            dxva2.GetMonitorBrightness.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+            dxva2.GetMonitorBrightness.restype = wintypes.BOOL
+            dxva2.SetMonitorBrightness.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            dxva2.SetMonitorBrightness.restype = wintypes.BOOL
+            dxva2.DestroyPhysicalMonitors.argtypes = [
+                wintypes.DWORD, ctypes.POINTER(_PHYSICAL_MONITOR)]
+            dxva2.DestroyPhysicalMonitors.restype = wintypes.BOOL
+
+            hmons = []
+
+            def _cb(hmon, hdc, lprect, lparam):
+                if hmon:
+                    hmons.append(hmon)
+                return True
+
+            cb = mon_enum_proc(_cb)
+            user32.EnumDisplayMonitors(None, None, cb, 0)
+            if not hmons:
+                return False
+            try:
+                primary = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+                if primary in hmons:
+                    hmons.remove(primary)
+                    hmons.insert(0, primary)
+            except Exception:
+                pass
+
+            first_cur = None
+            for hmon in hmons:
+                n = wintypes.DWORD(0)
+                if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, ctypes.byref(n)) or n.value <= 0:
+                    continue
+                arr = (_PHYSICAL_MONITOR * n.value)()
+                if not dxva2.GetPhysicalMonitorsFromHMONITOR(
+                        hmon, n.value, ctypes.cast(arr, ctypes.POINTER(_PHYSICAL_MONITOR))):
+                    continue
+                used = False
+                for i in range(n.value):
+                    pm = arr[i]
+                    mn, cur, mx = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+                    ok = dxva2.GetMonitorBrightness(
+                        pm.hPhysicalMonitor, ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx))
+                    if ok and mx.value > mn.value:
+                        self._ddc_monitors.append((pm.hPhysicalMonitor, int(mn.value), int(mx.value)))
+                        if first_cur is None:
+                            first_cur = (int(cur.value), int(mn.value), int(mx.value))
+                        used = True
+                if used:
+                    self._ddc_arrays.append((n.value, arr))
+                else:
+                    dxva2.DestroyPhysicalMonitors(
+                        n.value, ctypes.cast(arr, ctypes.POINTER(_PHYSICAL_MONITOR)))
+            if self._ddc_monitors and first_cur is not None:
+                cur, mn, mx = first_cur
+                pct = int(round((cur - mn) * 100.0 / max(1, mx - mn)))
+                self._target = max(0, min(100, pct))
+                self._last_applied_target = self._target
+                self._mode = "ddc"
+                return True
+        except Exception as exc:
+            if self.debug:
+                print(f"BRIGHTDBG ddc_init_error={exc}", flush=True)
+        self._ddc_monitors = []
+        for n, arr in self._ddc_arrays:
+            try:
+                ctypes.windll.dxva2.DestroyPhysicalMonitors(
+                    n, ctypes.cast(arr, ctypes.POINTER(_PHYSICAL_MONITOR)))
+            except Exception:
+                pass
+        self._ddc_arrays = []
+        return False
+
+    def _start_wmi_proc(self) -> bool:
+        try:
+            if self._wmi_proc is not None and self._wmi_proc.poll() is None:
+                return True
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._wmi_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1, creationflags=flags)
+            return True
+        except Exception as exc:
+            self._wmi_proc = None
+            if self.debug:
+                print(f"BRIGHTDBG wmi_proc_error={exc}", flush=True)
+            return False
+
+    def _close_wmi_proc(self):
+        proc = getattr(self, "_wmi_proc", None)
+        self._wmi_proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+    def _wmi_send(self, script: str, expect_prefix: str) -> str:
+        """向常驻 PowerShell 发送一行命令并读回带前缀的结果行；进程退出时抛异常由调用方重试/重启。"""
+        if not self._start_wmi_proc():
+            raise RuntimeError("wmi shell unavailable")
+        proc = self._wmi_proc
+        proc.stdin.write(script.replace("\n", " ") + "\n")
+        proc.stdin.flush()
+        while True:
+            line = proc.stdout.readline()
+            if line == "":
+                self._close_wmi_proc()
+                raise RuntimeError("wmi shell closed")
+            s = line.strip()
+            if s.startswith(expect_prefix):
+                return s
+
+    def _init_wmi(self) -> bool:
+        """探测 WMI 亮度；要求 WmiMonitorBrightness 实例属于当前 Active 的显示器。"""
+        try:
+            if not self._start_wmi_proc():
+                return False
+            script = (
+                "$active = @(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBasicDisplayParams "
+                "-ErrorAction SilentlyContinue | Where-Object { $_.Active } | ForEach-Object { $_.InstanceName }); "
+                "$b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness "
+                "-ErrorAction SilentlyContinue | Where-Object { ($active.Count -eq 0) -or ($active -contains $_.InstanceName) } "
+                "| Select-Object -First 1; "
+                "if ($b) { Write-Output ('QFINFO|' + $b.InstanceName + '|' + $b.CurrentBrightness) } "
+                "else { Write-Output 'QFINFO||' }")
+            info = self._wmi_send(script, "QFINFO|")
+            parts = info.split("|")
+            inst = parts[1].strip() if len(parts) > 1 else ""
+            cur = int(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else -1
+            if inst and 0 <= cur <= 100:
+                self._target = cur
+                self._last_applied_target = cur
+                self._mode = "wmi"
+                return True
+        except Exception as exc:
+            if self.debug:
+                print(f"BRIGHTDBG wmi_init_error={exc}", flush=True)
+        self._close_wmi_proc()
+        return False
+
+    # ---- 调节 ----
+    def adjust(self, direction: int, ticks: int = 1):
+        ticks = max(1, int(ticks))
+        with self._cond:
+            if self._target is None:
+                return
+            step = int(direction) * ticks * self.STEP_PERCENT
+            new_target = max(0, min(100, int(self._target) + step))
+            if new_target == self._target:
+                return
+            self._target = new_target
+            self._seq += 1
+            self._cond.notify()
+
+    def _worker(self):
+        """后台合并写入：目标亮度可高频变化，但 DDC 按最小间隔节流；失败不标记已应用并稍后重试。"""
+        last_write = -1e9
+        fail_streak = 0
+        while True:
+            with self._cond:
+                while not self._stop and self._applied_seq >= self._seq:
+                    self._cond.wait(timeout=1.0)
+                if self._stop:
+                    return
+                seq = self._seq
+                target = int(self._target)
+                if target == self._last_applied_target:
+                    self._applied_seq = max(self._applied_seq, seq)
+                    continue
+                interval = self.DDC_MIN_WRITE_INTERVAL if self._mode == "ddc" else 0.0
+                if fail_streak > 0:
+                    interval = max(interval, self.DDC_RETRY_INTERVAL)
+                wait = last_write + interval - time.monotonic()
+                if wait > 0.0:
+                    self._cond.wait(timeout=wait)
+                    continue   # 等待期间目标可能又变了，重新取最新目标再写
+            try:
+                ok = self._apply_target(target)
+            except Exception as exc:
+                ok = False
+                if self.debug:
+                    print(f"BRIGHTDBG apply_error={exc} target={target}", flush=True)
+            last_write = time.monotonic()
+            with self._cond:
+                if ok:
+                    fail_streak = 0
+                    self._last_applied_target = target
+                    self._applied_seq = max(self._applied_seq, seq)
+                else:
+                    fail_streak += 1
+                    if self.debug:
+                        print(f"BRIGHTDBG retry_after_failure target={target} streak={fail_streak}", flush=True)
+                    # 不更新 _last_applied_target / _applied_seq：等重试间隔后按最新目标重试
+
+    def _apply_target(self, target: int) -> bool:
+        if self._mode == "ddc":
+            dxva2 = ctypes.windll.dxva2
+            all_ok = True
+            for handle, mn, mx in self._ddc_monitors:
+                raw = int(round(mn + (mx - mn) * float(target) / 100.0))
+                try:
+                    ok = bool(dxva2.SetMonitorBrightness(handle, wintypes.DWORD(raw)))
+                except Exception:
+                    ok = False
+                if not ok:
+                    all_ok = False
+                if self.debug:
+                    print(f"BRIGHTDBG ddc_set target={target} raw={raw} ok={ok}", flush=True)
+            return all_ok
+        if self._mode == "wmi":
+            script = (
+                "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
+                "| Select-Object -First 1; "
+                "if ($m) { Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness "
+                "-Arguments @{ Brightness = [byte]" + str(int(target))
+                + "; Timeout = [uint32]1 } | Out-Null; Write-Output 'QFOK' } else { Write-Output 'QFNO' }")
+            try:
+                res = self._wmi_send(script, "QF")
+                ok = (res == "QFOK")
+                if self.debug:
+                    print(f"BRIGHTDBG wmi_set target={target} ok={ok}", flush=True)
+                return ok
+            except Exception as exc:
+                if self.debug:
+                    print(f"BRIGHTDBG wmi_error={exc} target={target}", flush=True)
+                return False
+        return False
+
+    def close(self):
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+        for n, arr in self._ddc_arrays:
+            try:
+                ctypes.windll.dxva2.DestroyPhysicalMonitors(
+                    n, ctypes.cast(arr, ctypes.POINTER(_PHYSICAL_MONITOR)))
+            except Exception:
+                pass
+        self._ddc_arrays = []
+        self._close_wmi_proc()
 
 
 class _WINMOUSEINPUT(ctypes.Structure):
@@ -202,6 +561,9 @@ class WinMouseBackend:
     VK_LWIN = 0x5B
     VK_TAB = 0x09
     VK_D = 0x44
+    VK_H = 0x48
+    VK_VOLUME_DOWN = 0xAE
+    VK_VOLUME_UP = 0xAF
     KEYEVENTF_KEYUP = 0x0002
 
     def __init__(self, debug: bool = False):
@@ -245,8 +607,40 @@ class WinMouseBackend:
         self.scroll_log = []
         self.last_sendinput_ok = None
         self.left_down_active = False
+        # 运行时可取消接管：False 时所有系统注入（鼠标/滚轮/点击/热键/音量/亮度/缩放）全部拦截，
+        # 仅保留 left_up 以释放可能还按住的左键。
+        self.takeover_enabled = True
+        self._brightness = None
+        self._brightness_probed = False
+
+    def set_takeover(self, enabled: bool):
+        """切换是否真正接管系统输入。取消接管时先抬起仍按住的左键；恢复时同步真实光标位置。"""
+        enabled = bool(enabled)
+        if enabled == self.takeover_enabled:
+            return
+        if not enabled:
+            if self.left_down_active:
+                try:
+                    self.left_up()
+                except Exception:
+                    pass
+            self.takeover_enabled = False
+        else:
+            self.sync_cursor()
+            self.takeover_enabled = True
+
+    def sync_cursor(self):
+        """把后端记录的光标坐标同步为当前真实鼠标位置（恢复接管时避免指针跳变）。"""
+        try:
+            pt = wintypes.POINT()
+            self.user32.GetCursorPos(ctypes.byref(pt))
+            self.x, self.y = int(pt.x), int(pt.y)
+        except Exception:
+            pass
 
     def move(self, x, y):
+        if not self.takeover_enabled:
+            return
         x = max(0, min(self.screen_w - 1, int(x)))
         y = max(0, min(self.screen_h - 1, int(y)))
         if x != self.x or y != self.y:
@@ -340,6 +734,8 @@ class WinMouseBackend:
         return False
 
     def scroll(self, direction: str, ticks: int):
+        if not self.takeover_enabled:
+            return
         delta = 120 * max(1, int(ticks))
         act = self._activate_target() if direction in ("up", "down", "left", "right") else {}
         if direction == "up":
@@ -361,14 +757,31 @@ class WinMouseBackend:
                   f"activated={act.get('activated')} own={act.get('own')} {self._target_desc()}", flush=True)
 
     def left_click(self):
+        if not self.takeover_enabled:
+            return
         self.user32.mouse_event(self.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, None)
         self.user32.mouse_event(self.MOUSEEVENTF_LEFTUP, 0, 0, 0, None)
         self.counts["left_click"] += 1
         if self.debug:
             print(f"CLICKDBG left {self._target_desc()}", flush=True)
 
+    def double_click(self):
+        """左键双击（点赞 Thumb_Up）：两次按下+抬起，间隔 60ms 确保系统识别为双击。"""
+        if not self.takeover_enabled:
+            return
+        for i in range(2):
+            self.user32.mouse_event(self.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, None)
+            self.user32.mouse_event(self.MOUSEEVENTF_LEFTUP, 0, 0, 0, None)
+            if i == 0:
+                time.sleep(0.06)
+        self.counts["double_click"] += 1
+        if self.debug:
+            print(f"CLICKDBG double {self._target_desc()}", flush=True)
+
     def right_click(self):
         """右键单击（我爱你手势 ILoveYou）：按下 + 抬起。"""
+        if not self.takeover_enabled:
+            return
         self.user32.mouse_event(self.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, None)
         self.user32.mouse_event(self.MOUSEEVENTF_RIGHTUP, 0, 0, 0, None)
         self.counts["right_click"] += 1
@@ -377,6 +790,8 @@ class WinMouseBackend:
 
     def _win_hotkey(self, vk: int, name: str):
         """Win + 单键（keybd_event）：按下 Win → 按下/抬起该键 → 抬起 Win，保证 Win 不会卡在按下态。"""
+        if not self.takeover_enabled:
+            return
         u = self.user32
         u.keybd_event(self.VK_LWIN, 0, 0, None)
         try:
@@ -396,8 +811,14 @@ class WinMouseBackend:
         """Win+D：显示桌面（再次触发恢复窗口）。"""
         self._win_hotkey(self.VK_D, "win_d")
 
+    def win_h(self):
+        """Win+H：Windows 自带语音输入（语音键入）开/关。"""
+        self._win_hotkey(self.VK_H, "win_h")
+
     def left_down(self):
         """左键按下（五指捏合按住 = 拖动选取）：一直保持到 left_up / cleanup。"""
+        if not self.takeover_enabled:
+            return
         if self.left_down_active:
             return
         self.left_down_active = True
@@ -415,20 +836,75 @@ class WinMouseBackend:
         if self.debug:
             print(f"DRAGDBG up {self._target_desc()}", flush=True)
 
-    def zoom(self, direction: int):
-        """按住 Ctrl 发一格滚轮：浏览器 / 看图 / Office 里就是放大 / 缩小。"""
+    def zoom(self, direction: int, repeat: int = 1):
+        """按住 Ctrl 发 repeat 格滚轮：浏览器 / 看图 / Office 里就是放大 / 缩小。"""
+        if not self.takeover_enabled:
+            return
+        repeat = max(1, int(repeat))
         delta = 120 if direction > 0 else -120
         act = self._activate_target()
+        ok = False
         self.user32.keybd_event(self.VK_CONTROL, 0, 0, None)
         try:
-            ok = self._send_wheel(self.MOUSEEVENTF_WHEEL, delta)
+            for _ in range(repeat):
+                ok = self._send_wheel(self.MOUSEEVENTF_WHEEL, delta)
         finally:
             self.user32.keybd_event(self.VK_CONTROL, 0, self.KEYEVENTF_KEYUP, None)
         self.last_sendinput_ok = ok
-        self.counts["zoom_in" if direction > 0 else "zoom_out"] += 1
+        self.counts["zoom_in" if direction > 0 else "zoom_out"] += repeat
         if self.debug:
-            print(f"ZOOMDBG dir={'in' if direction > 0 else 'out'} sendinput_ok={ok} "
+            print(f"ZOOMDBG dir={'in' if direction > 0 else 'out'} repeat={repeat} sendinput_ok={ok} "
                   f"activated={act.get('activated')} own={act.get('own')} {self._target_desc()}", flush=True)
+
+    def volume(self, direction: int, repeat: int = 1):
+        """系统音量加/减（VK_VOLUME_UP/DOWN 媒体键，系统全局生效，不依赖前台窗口）。"""
+        if not self.takeover_enabled:
+            return
+        repeat = max(1, int(repeat))
+        vk = self.VK_VOLUME_UP if direction > 0 else self.VK_VOLUME_DOWN
+        for _ in range(repeat):
+            self.user32.keybd_event(vk, 0, 0, None)
+            self.user32.keybd_event(vk, 0, self.KEYEVENTF_KEYUP, None)
+        key = "volume_up" if direction > 0 else "volume_down"
+        self.counts[key] += repeat
+        if self.debug:
+            print(f"VOLUMEDBG dir={'up' if direction > 0 else 'down'} repeat={repeat}", flush=True)
+
+    def _get_brightness(self):
+        if not self._brightness_probed:
+            self._brightness_probed = True
+            try:
+                ctrl = WindowsBrightnessController(debug=self.debug)
+                if ctrl.available:
+                    self._brightness = ctrl
+                else:
+                    if self.debug:
+                        print("BRIGHTDBG unavailable (ddc+wmi failed)", flush=True)
+                    try:
+                        ctrl.close()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                if self.debug:
+                    print(f"BRIGHTDBG init_error={exc}", flush=True)
+        return self._brightness
+
+    def has_brightness(self) -> bool:
+        return self._get_brightness() is not None
+
+    def brightness(self, direction: int, repeat: int = 1):
+        """屏幕亮度加/减：DDC/CI 优先，WMI 回退；后台线程合并写入。"""
+        if not self.takeover_enabled:
+            return
+        repeat = max(1, int(repeat))
+        ctrl = self._get_brightness()
+        if ctrl is not None:
+            ctrl.adjust(direction, repeat)
+        key = "brightness_up" if direction > 0 else "brightness_down"
+        self.counts[key] += repeat
+        if self.debug:
+            level = ctrl.current_percent if ctrl is not None else None
+            print(f"BRIGHTDBG dir={'up' if direction > 0 else 'down'} repeat={repeat} level={level}", flush=True)
 
     def cleanup(self):
         # 退出/异常时如果左键还按着（拖动中），必须先抬起，避免系统里残留“按住左键”
@@ -437,6 +913,12 @@ class WinMouseBackend:
                 self.left_up()
             except Exception:
                 pass
+        if getattr(self, "_brightness", None) is not None:
+            try:
+                self._brightness.close()
+            except Exception:
+                pass
+            self._brightness = None
 
 
 def get_screen_size():
@@ -468,11 +950,14 @@ class DynamicMouseController:
     # 核心看食指+中指：伸直（腕->指尖 / 掌长）且并拢（指尖间距 / 指根间距）。
     # 无名指、小指不单独要求弯曲（2D 投影不可靠），只要求「至少一根明显比中指短」：
     # 素材实测五指张开的手掌 ring_ratio≈0.98~1.00，双指并拢≈0.53，取门限 0.95 排除张开手掌。
-    TWO_REACH = 1.10      # 食指、中指伸直进入门限
-    TWO_REACH_KEEP = 0.95 # 已进入双指状态后的保持门限（轻微弯曲不丢状态）
+    TWO_REACH = 1.05      # 食指、中指伸直进入门限（向下移动时手指透视变短，1.25 会把真实双指挡住）
+    TWO_REACH_KEEP = 0.95 # 已进入双指状态后的保持门限（手背/点赞误锁已由前面的 _thumb_up_geometry 排除）
     TWO_SEP = 1.75        # 指尖间距 / 食指-中指指根间距：进入门限（分开手指即退出）
     TWO_SEP_KEEP = 2.05   # 已进入双指状态后的保持门限
     TWO_RING_RATIO = 0.95 # min(r16, r20) / r12：无名指/小指至少一根明显短于中指
+    # 进入双指需要连续 3 帧（约 0.1s），过滤捏合松开瞬间 1~2 帧的抖动；
+    # 手背点赞误判由 detect_pose 中排在前面的点赞几何直接排除，不再依赖高门槛和大延迟。
+    TWO_ENTER_FRAMES = 3
     # 明确的“双指并拢”证据：用于在拇指靠近食指时仍优先判为双指滚动，而不是捏合移动鼠标
     TWO_STRONG_REACH = 1.35
     TWO_STRONG_SEP = 1.45
@@ -491,44 +976,70 @@ class DynamicMouseController:
     # 对用户自拍片段没有额外收益，仅保留开关备后续实验
     TWO_TRACK_IN_GRACE = False
 
-    # ---- 静态手势（内置分类）：只在动态手势空闲（stable/raw 都是 None）时生效 ----
-    # 点赞按住放大 / 倒赞按住缩小（Ctrl + 滚轮），剪刀手左键单击，我爱你手势（ILoveYou）右键单击
-    STATIC_ZOOM = {"Thumb_Up": +1, "Thumb_Down": -1}
-    STATIC_CLICK = {"Victory": "left", "ILoveYou": "right"}
+    # ---- 静态手势（内置分类/自研几何）：只在动态手势空闲（stable/raw 都是 None）时生效 ----
+    # 剪刀手左键单击，我爱你手势（ILoveYou）右键单击，点赞 Thumb_Up 左键双击；
+    # 六手势（Six_Up，拇指+小指伸出）长按进/退缩放模式。
+    STATIC_CLICK = {"Victory": "left", "ILoveYou": "right", "Thumb_Up": "double"}
+    # 点赞双击的几何校验：拇指伸直 + 其余四指蜷起 + 拇指尖与食指尖分开 + 拇指朝上。
+    # 用“拇指长 / 四指最长”的相对比例判定，不依赖手心/手背朝向——实测手背朝镜头时
+    # 拇指透视会变短（r4 可从 2.0 降到 1.2），绝对阈值会漏；相对比例仍稳定区分举拳/六/张开手掌。
+    THUMB_UP_GATE_ENABLED = True
+    THUMB_UP_R4_MIN = 1.15
+    THUMB_UP_F4_RATIO_MAX = 0.66   # 四指最长 r <= 0.66 * 拇指长 r4（实机标定：手背点赞 0.5~0.65，六手势约 0.8、张开手掌 >1）
+    THUMB_UP_F4_MAX = 1.60         # 四指不能真的伸直（防拇指特别靠近镜头时比例失真）
+    THUMB_UP_D48_MIN = 0.50
+    THUMB_UP_D48_RATIO_MIN = 0.38  # d48 >= 0.38 * r4（实机手背点赞 0.38~0.55；蜷拳/捏合只有 0.1~0.2）
+    THUMB_UP_DIR_MIN = 0.15
+    # 点赞必须连续保持 0.22s（同时动态层空闲）才双击：MediaPipe 在捏合/双指过渡帧会短暂
+    # 误报 Thumb_Up；实机标定过渡误报只持续 1~3 帧（≤0.1s），0.22s 可过滤且保留手背快比手感。
+    THUMB_UP_HOLD_S = 0.22
+    # ---- 四指语音输入（四指伸直 + 大拇指贴掌心，自研几何）----
+    # 按住进入语音输入（Win+H 开关一次），保持手势期间不重复发送，松开后延迟关闭。
+    # 标定：四指伸直时 r8/r12/r16/r20 都明显大于蜷指手势；大拇指贴掌时
+    # tmid=拇指尖到中指根距离、tcen=拇指尖到掌心距离都很小（张开手掌的拇指远离掌心）。
+    # 与双指滚动互斥：四指并拢时 ring_ratio 也常低于 0.95，必须在 detect_pose 中提前排除。
+    FOUR_FINGERS_GATE_ENABLED = True
+    FOUR_FINGERS_R8_ON = 1.40
+    FOUR_FINGERS_R12_ON = 1.45
+    FOUR_FINGERS_R16_ON = 1.35
+    FOUR_FINGERS_R20_ON = 1.30
+    FOUR_FINGERS_R8_KEEP = 1.25
+    FOUR_FINGERS_R12_KEEP = 1.30
+    FOUR_FINGERS_R16_KEEP = 1.20
+    FOUR_FINGERS_R20_KEEP = 1.15
+    FOUR_FINGERS_THUMB_MID_ON = 0.50    # 拇指尖到中指根距离 / 掌长
+    FOUR_FINGERS_THUMB_MID_KEEP = 0.58
+    FOUR_FINGERS_THUMB_CENTER_ON = 0.42 # 拇指尖到掌心距离 / 掌长
+    FOUR_FINGERS_THUMB_CENTER_KEEP = 0.50
+    FOUR_FINGERS_HOLD_S = 0.20          # 连续保持多久开启（防误触）
+    FOUR_FINGERS_RELEASE_S = 0.30       # 手势丢失后多久停止语音输入（容忍单帧抖动）
     # ---- 静态手势长按设定时长 → 系统快捷键（只在动态空闲时计时，松开/换手势即取消） ----
     #   张开手掌 Open_Palm  按住 OPEN_PALM_HOLD_S 秒（默认 3 秒）= Win+Tab（任务视图）
     #   握拳 Closed_Fist   按住 CLOSED_FIST_HOLD_S 秒（默认 3 秒）= Win+D（显示桌面；再按一次恢复窗口）
-    #   两个动作的保持时间独立可调；None 表示回退到 STATIC_HOLD_S
+    #   单指朝上 Pointing_Up 按住 1 秒 = 开启 / 退出音量模式（音量模式下指针/点击/滚动暂停）
+    #   六手势 Six_Up（拇指+小指伸出）按住 1 秒 = 开启 / 退出缩放模式
+    #   保持时间独立可调；None 表示回退到 STATIC_HOLD_S
     #   一次按住只触发一次（触发后继续按不会重复），必须松开/换手势后重新计时
     STATIC_HOLD_S = 3.0
     OPEN_PALM_HOLD_S = None
     CLOSED_FIST_HOLD_S = None
+    VOLUME_MODE_HOLD_S = 1.0
+    BRIGHTNESS_MODE_HOLD_S = 1.0
+    ZOOM_MODE_HOLD_S = 1.0
     STATIC_HOLD = {
         "Open_Palm": {"action": "win_tab", "hotkey": "Win+Tab", "cn": "展示后台任务",
                       "color": SKY, "hold_attr": "OPEN_PALM_HOLD_S"},
         "Closed_Fist": {"action": "win_d", "hotkey": "Win+D", "cn": "显示桌面",
                         "color": LIME, "hold_attr": "CLOSED_FIST_HOLD_S"},
+        "Pointing_Up": {"action": "toggle_volume_mode", "hotkey": "长按1秒 进/退音量模式", "cn": "音量模式",
+                        "color": CYAN, "hold_attr": "VOLUME_MODE_HOLD_S"},
+        "Middle_Up": {"action": "toggle_brightness_mode", "hotkey": "长按1秒 进/退亮度模式", "cn": "亮度模式",
+                      "color": AMBER, "hold_attr": "BRIGHTNESS_MODE_HOLD_S"},
+        "Six_Up": {"action": "toggle_zoom_mode", "hotkey": "长按1秒 进/退缩放模式", "cn": "缩放模式",
+                   "color": MINT, "hold_attr": "ZOOM_MODE_HOLD_S"},
     }
     STATIC_GESTURES_ENABLED = True   # test_field 自带静态手势面板，其子类会关闭这一份
-    ZOOM_FIRST_DELAY_S = 0.30        # 按住放大/缩小：进入瞬间先触发 1 次，再等 0.30s 进入连续节奏
-    ZOOM_REPEAT_S = 0.16             # 按住期间连续放大/缩小的间隔（秒）
     CLICK_COOLDOWN_S = 0.35          # 两次点击（左键/右键）的最小间隔（同一保持期内不连点）
-    # ---- 点赞/倒赞几何校验（修复“放大缩小手势停下后还在放大缩小”） ----
-    # 实机问题：手势停下（手放松/放下/半握）后，内置分类器仍可能残留 Thumb_Up/Thumb_Down 标签，
-    # 或与 None 交替闪烁（旧逻辑要连续 3 帧 None 才退出，闪烁时永远凑不齐）→ 缩放停不下来。
-    # 现在放大/缩小每帧必须同时满足：标签是 Thumb_Up/Thumb_Down + 关键点几何确实像点赞/倒赞：
-    #   拇指伸直（腕→拇指尖 / 掌长 r4 大）+ 其余四指蜷起（四指指尖到腕 / 掌长 都小）
-    #   + 拇指尖与食指尖分开（d48 大，排除捏合/剪刀手）+ 拇指朝向与标签一致（朝上/朝下）。
-    # 标定（gesture_media 9 段手势视频隔帧采样 554 个手部帧）：Thumb_Up/Thumb_Down 127/127 通过
-    #   （r4 最低 1.72、四指 f4max 最高 1.20、d48 最低 0.71），其余 427 帧按各自标签 0 通过
-    #   （即使强行按 Thumb_Up 校验也只有 1 帧 open_palm 过渡帧能过）。
-    STATIC_ZOOM_GATE = True
-    THUMB_R4_MIN = 1.55        # 拇指尖到腕 / 掌长：伸直 ≥ ~1.7，蜷起/放松 ≤ ~1.6
-    THUMB_F4MAX = 1.35         # 食指/中指/无名指/小指指尖到腕 / 掌长的最大值：蜷起 ≤ ~1.2，张开/伸指 ≥ ~1.6
-    THUMB_D48_MIN = 0.55       # 拇指尖-食指尖 / 掌长：拇指张开 ≥ ~0.7，捏合/剪刀手很小
-    THUMB_DIR_MIN = 0.15       # 拇指朝向归一化 |dy|：Thumb_Up 需 ≤ -0.15（朝上），Thumb_Down 需 ≥ +0.15（朝下）
-    ZOOM_ENTER_N = 2           # 标签+几何 连续 N 帧成立才进入放大/缩小
-    ZOOM_RELEASE_N = 3         # 放大/缩小期间 连续 N 帧不成立就退出（标签变了/闪烁/几何不像都算）
 
     # ---- 剪刀手（Victory）灵敏度修正（修复“剪刀手识别不够灵敏”） ----
     # 实机 44 分钟日志（40369 帧）定位到两个问题：
@@ -604,11 +1115,63 @@ class DynamicMouseController:
     SWIPE_IDLE_RECENTER_S = 0.35
     SWIPE_IDLE_EPS = 0.006
 
+    # ---- 音量模式（与捏合移动鼠标完全分开，避免同一手势抢动作） ----
+    # 单指朝上 Pointing_Up 长按 VOLUME_MODE_HOLD_S 秒进入/退出；
+    # 进入后先捏住拇指+食指激活，之后保持捏住 = 音量持续减，拉开拇指食指 = 音量持续加；
+    # 中间距离停止，不需要反复做开合动作。每格系统音量键约 2%。
+    # 控制面板「音量变化速度」以倍数调整重复间隔：VOLUME_TICK_INTERVAL = BASE / 倍数（越大越快）。
+    VOLUME_TICK_INTERVAL_BASE = 0.15  # 1.00× 时每格音量的重复间隔（秒）
+    VOLUME_TICK_INTERVAL = VOLUME_TICK_INTERVAL_BASE
+    VOLUME_SPEED = 1.0                # 音量变化速度倍数（控制面板可调）
+    VOLUME_INVERT = False             # False: 捏住=减，拉开=加；True 反转（音量/亮度/缩放共用，控制面板可调）
+    VOLUME_R8_MIN = 1.05              # 食指仍伸直（握拳不调数值）
+    VOLUME_PINCH_D48 = 0.50           # 捏合进入“减”的 d48 上限（并要求 pinch 手型，排除双指）
+    VOLUME_PINCH_RELEASE_D48 = 0.58   # 已捏住状态保持到该值，超过则离开“减”
+    VOLUME_OPEN_D48 = 0.85            # 拉开进入“加”的 d48 下限
+    VOLUME_OPEN_RELEASE_D48 = 0.70    # 已拉开状态保持到该值，低于则离开“加”
+
+    # ---- 亮度模式（与音量模式完全同构，竖中指 Middle_Up 长按开关） ----
+    # 内置手势分类没有“竖起中指”，用关键点几何自研判定（见 _middle_up_geometry）：
+    #   中指伸直朝上（r12 大 + 指尖在中指根上方）且食指/无名指/小指蜷起（r8/r16/r20 小）；拇指不限。
+    # 进入后与音量共用同一套“先捏住激活，捏住=减、拉开=加、中间停止”状态机；
+    # 速度单独由控制面板「亮度变化速度」调整（BRIGHTNESS_TICK_INTERVAL = BASE / 倍数）。
+    MIDDLE_UP_GATE_ENABLED = True
+    MIDDLE_UP_R12_ON = 1.40           # 中指伸直进入阈值（腕→中指尖 / 掌长）
+    MIDDLE_UP_R12_KEEP = 1.25         # 已竖起后保持阈值
+    MIDDLE_UP_FOLD_MAX_ON = 1.18      # 食指/无名指/小指蜷起上限（三指 r8/r16/r20 最大值；手背视角关键点略偏，放宽）
+    MIDDLE_UP_FOLD_MAX_KEEP = 1.28    # 已竖起后保持上限（实机正面约 0.7~1.0，捏合时食指常 1.05~1.2 但动态占用时允许=false）
+    MIDDLE_UP_DY_MIN = 0.30           # (中指根 y - 中指尖 y) / 掌长：指尖朝上程度（排除横向中指）
+    BRIGHTNESS_TICK_INTERVAL_BASE = 0.15  # 1.00× 时每格亮度的重复间隔（秒）
+    BRIGHTNESS_TICK_INTERVAL = BRIGHTNESS_TICK_INTERVAL_BASE
+    BRIGHTNESS_SPEED = 1.0            # 亮度变化速度倍数（控制面板独立可调）
+
+    # ---- 缩放模式（与音量/亮度完全同构，六手势 Six_Up 长按开关） ----
+    # 内置分类没有“六”手势（拇指+小指伸出，食指/中指/无名指蜷起），用关键点几何自研判定：
+    #   拇指伸直（r4 大）+ 小指伸直（r20 大）+ 食指/中指/无名指蜷起（max(r8,r12,r16) 小）
+    #   + 拇指与食指分开（d48 大，排除捏合/OK）。
+    # 进入后先捏住食指+拇指激活，保持捏住 = 持续缩小，拉开 = 持续放大，中间距离停止；
+    # 速度单独由控制面板「缩放变化速度」调整（ZOOM_TICK_INTERVAL = BASE / 倍数）。
+    SIX_UP_GATE_ENABLED = True
+    SIX_UP_R20_ON = 1.30              # 小指伸直进入阈值（腕→小指尖 / 掌长）
+    SIX_UP_R20_KEEP = 1.18
+    SIX_UP_R4_ON = 1.45               # 拇指伸直进入阈值（腕→拇指尖 / 掌长）
+    SIX_UP_R4_KEEP = 1.35
+    SIX_UP_FOLD_MAX_ON = 1.40         # 食指/中指/无名指蜷起上限（实机六手势约 0.9~1.3，张开手掌约 1.9+）
+    SIX_UP_FOLD_MAX_KEEP = 1.55
+    SIX_UP_D48_ON = 0.55              # 拇指尖-食指尖分开（排除捏合/OK）
+    SIX_UP_D48_KEEP = 0.45
+    # 缩放每格是 Ctrl+滚轮，浏览器/Office 单格缩放幅度约 10%~25%，远大于音量/亮度单格（约 2%）；
+    # 因此基础间隔不能沿用 0.15s（否则 1 秒连发 6~7 格，缩放会“跳好几级”），单独放宽到 0.60s。
+    ZOOM_TICK_INTERVAL_BASE = 0.60    # 1.00× 时每格缩放的重复间隔（秒）
+    ZOOM_TICK_INTERVAL = ZOOM_TICK_INTERVAL_BASE
+    ZOOM_SPEED = 1.0                  # 缩放变化速度倍数（控制面板独立可调）
+
     def __init__(self, backend, screen_w: int, screen_h: int,
                  gain: float = 1.25, deadzone: float = 0.0003, smooth: float = 0.55,
                  swipe_min_dist: float = SWIPE_MIN_DIST, swipe_steps: int = 3,
                  swipe_repeat_s: float = SWIPE_REPEAT_S):
         self.backend = backend
+        self.takeover_enabled = True
         self.screen_w, self.screen_h = int(screen_w), int(screen_h)
         self.x, self.y = float(backend.x), float(backend.y)
         self.gain = float(gain)
@@ -668,6 +1231,7 @@ class DynamicMouseController:
         # 点击锁存：本次按住是否已经点过 / 连续无点击手势证据的起点（重新武装用，见 _update_static）
         self._click_done_gesture = None
         self._click_absent_since = None
+        self._thumb_up_since = None     # 点赞连续满足（标签+几何+动态空闲）的起点
         # 静态手势长按计时（Open_Palm 3s=Win+Tab / Closed_Fist 3s=Win+D）
         self._hold_gesture = None           # 正在计时的长按手势（None=未在计时）
         self._hold_start = 0.0
@@ -675,8 +1239,34 @@ class DynamicMouseController:
         self.last_hold_fire_time = -99.0
         self.last_hold_fire_gesture = None
         self.hold_counts = collections.Counter()
+        # 四指语音输入（按住开启 Win+H，持续手势期间保持，松开延迟关闭）
+        self.voice_input_active = False
+        self._voice_hold_since = None    # 连续保持四指手势的起点（开启前计时）
+        self._voice_absent_since = None  # 语音输入开启后四指手势消失的起点（松开延迟）
+        self.voice_input_counts = collections.Counter()
         self.last_zoom_direction = None
         self.last_zoom_time = -99.0
+
+        # 音量模式（Pointing_Up 长按开关；捏住/拉开拇指食指持续调音量）
+        self.volume_mode = False
+        self._volume_armed = False
+        self._volume_state = 0          # -1=捏住（音量-），+1=拉开（音量+），0=中间停止
+        self._volume_last_tick_time = None
+        self.last_volume_direction = None
+        self.last_volume_time = -99.0
+        self.volume_counts = collections.Counter()
+
+        # 亮度模式（Middle_Up 竖中指长按开关；调节状态复用 _volume_armed/_volume_state/_volume_last_tick_time）
+        self.brightness_mode = False
+        self.last_brightness_direction = None
+        self.last_brightness_time = -99.0
+        self.brightness_counts = collections.Counter()
+        self._middle_up_active = False
+
+        # 缩放模式（Six_Up 六手势长按开关；调节状态同样复用 _volume_armed/_volume_state/_volume_last_tick_time）
+        self.zoom_mode = False
+        self._six_up_active = False
+        self._four_fingers_active = False
 
         # 五指捏合拖动（左键按住）
         self._five_grace = 0                # 五指捏合中 raw 抖动的宽限帧数
@@ -711,6 +1301,85 @@ class DynamicMouseController:
         self.toast_color = color
         self.toast_time = clock
 
+    def set_takeover(self, enabled: bool, clock=None):
+        """运行时取消 / 恢复系统接管（托盘右键“取消接管 / 恢复接管”）。
+
+        取消接管：先停止语音输入（发 Win+H 关闭）、结束调节模式、抬起左键，再让后端拦截所有
+        系统注入；摄像头识别与预览继续运行，但不再移动鼠标 / 点击 / 滚动 / 发快捷键。
+        恢复接管：重新开启后端注入，并把控制器位置同步回当前真实光标，避免指针跳变。
+        """
+        enabled = bool(enabled)
+        if enabled == self.takeover_enabled:
+            return
+        clock = self.clock if clock is None else float(clock)
+        if not enabled:
+            # 此时后端仍未关闭，Win+H 才能真正关掉正在进行的语音输入
+            self._stop_voice_input(clock, "takeover_off")
+            self._reset_mode_gesture_states(clock, "takeover_off")
+            self.volume_mode = False
+            self.brightness_mode = False
+            self.zoom_mode = False
+            self._middle_up_active = False
+            self._six_up_active = False
+            self._four_fingers_active = False
+            try:
+                if callable(getattr(self.backend, "left_up", None)):
+                    self.backend.left_up()
+            except Exception:
+                pass
+            self._hold_gesture = None
+            self._hold_start = 0.0
+            self._hold_fired = False
+            self._voice_hold_since = None
+            self._voice_absent_since = None
+            self._thumb_up_since = None
+            self._click_done_gesture = None
+            self._click_absent_since = None
+            self.static_gesture = "None"
+            self.static_score = 0.0
+            self._static_last_raw = "None"
+            self._static_raw_count = 0
+            self.stable_pose = "None"
+            self.raw_pose = "None"
+            self._last_raw = "None"
+            self._raw_count = 0
+            self._two_grace = 0
+            self._five_grace = 0
+            self._reset_swipe_state()
+            self._two_absent_since = None
+            setter = getattr(self.backend, "set_takeover", None)
+            if callable(setter):
+                setter(False)
+            self.takeover_enabled = False
+            self._toast("已取消接管 · 手势控制已暂停", GRAY, clock)
+            self._log(clock, "takeover_off",
+                      x=int(round(self.x)), y=int(round(self.y)))
+        else:
+            setter = getattr(self.backend, "set_takeover", None)
+            if callable(setter):
+                setter(True)
+            sync = getattr(self.backend, "sync_cursor", None)
+            if callable(sync):
+                sync()
+            bx = getattr(self.backend, "x", None)
+            by = getattr(self.backend, "y", None)
+            if bx is not None and by is not None:
+                self.x, self.y = float(bx), float(by)
+            self._pinch_smooth = None
+            self._pinch_applied = None
+            self.pinch_anchor = None
+            self._drag_smooth = None
+            self._drag_applied = None
+            self._last_raw = "None"
+            self._raw_count = 0
+            self._two_grace = 0
+            self._five_grace = 0
+            self._reset_swipe_state()
+            self.takeover_enabled = True
+            self._toast("已恢复接管 · 手势控制已开启", CYAN, clock)
+            self._log(clock, "takeover_on",
+                      x=int(round(self.x)), y=int(round(self.y)))
+
     def detect_pose(self, lms):
         """返回 (raw_pose, metrics)。只看 21 个关键点的几何关系，不依赖内置手势分类。"""
         if not lms or len(lms) < 21:
@@ -718,6 +1387,7 @@ class DynamicMouseController:
         palm = _dist2(lms[0], lms[9])
         if palm < 1e-5:
             return "None", None
+        r4 = _dist2(lms[0], lms[4]) / palm
         r8 = _dist2(lms[0], lms[8]) / palm
         r12 = _dist2(lms[0], lms[12]) / palm
         r16 = _dist2(lms[0], lms[16]) / palm
@@ -728,7 +1398,7 @@ class DynamicMouseController:
         sep_ratio = sep / max(mcp_sep, 1e-5)
         # 无名指/小指里离腕更近的那根，相对中指指尖的距离（张开手掌≈1.0，双指并拢≈0.5）
         ring_ratio = min(r16, r20) / max(r12, 1e-6)
-        metrics = {"palm": palm, "r8": r8, "r12": r12, "r16": r16, "r20": r20,
+        metrics = {"palm": palm, "r4": r4, "r8": r8, "r12": r12, "r16": r16, "r20": r20,
                    "d48": d48, "sep": sep, "sep_ratio": sep_ratio, "ring_ratio": ring_ratio}
 
         # 0) 五指捏合（拇指+其余四指指尖全部聚拢）：内置分类没有这一类，纯关键点几何。
@@ -785,6 +1455,16 @@ class DynamicMouseController:
         if pinch:
             return "pinch", metrics
 
+        # 1.5) 点赞手型（拇指伸+四指蜷）绝不算双指滚动：手背朝镜头时点赞的食/中指
+        #      从腕看 r8/r12 可能到 1.0~1.2，加上四指蜷起的 ring_ratio≈0.65，会满足双指门限；
+        #      排除后点赞不会再被误锁成双指并随着手放下触发“向下滚动”。
+        if self._thumb_up_geometry(lms, metrics):
+            return "None", metrics
+
+        # 1.6) 四指伸直+拇指贴掌（语音输入手势）：四指并拢时双指规则也可能命中，先排除
+        if self._four_fingers_geometry(lms, metrics):
+            return "None", metrics
+
         # 2) 食指+中指伸直并拢（无名指/小指只做相对长度门限）；已进入双指状态时用更宽的保持门限防抖
         if self.stable_pose == "two_finger":
             reach_lim, sep_lim = self.TWO_REACH_KEEP, self.TWO_SEP_KEEP
@@ -797,6 +1477,20 @@ class DynamicMouseController:
         return "None", metrics
 
     def _on_pose_change(self, prev, new, clock):
+        # 音量/亮度/缩放模式：只跟踪捏合手型用于捏住/拉开调节，不触发鼠标移动/拖动/滚动/点击。
+        # 调节手势是否就绪/结束由 _update_level_adjust 按 VOLUME_D48/R8/R12 判定，这里不做 toast，
+        # 避免张开手指超过捏合阈值（pose 变 None）时误报“已松开”。
+        if self.volume_mode or self.brightness_mode or self.zoom_mode:
+            self._pinch_smooth = None
+            self._pinch_applied = None
+            self.pinch_anchor = None
+            if new == "pinch":
+                kind = ("zoom" if self.zoom_mode else
+                        ("brightness" if self.brightness_mode else "volume"))
+                self._log(clock, f"{kind}_pinch_start")
+            self._log(clock, f"pose:{prev}->{new}")
+            return
+
         if prev == "pinch" and new != "pinch":
             self._pinch_smooth = None
             self._pinch_applied = None
@@ -832,6 +1526,231 @@ class DynamicMouseController:
         if prev == "five_pinch" and new != "five_pinch":
             self._stop_drag(clock, "released")
         self._log(clock, f"pose:{prev}->{new}")
+
+    def _reset_volume_tracking(self):
+        self._volume_armed = False
+        self._volume_state = 0
+        self._volume_last_tick_time = None
+
+    def _reset_mode_gesture_states(self, clock, reason: str):
+        """进入/退出音量、亮度或缩放模式时清掉指针/点击/滚动/缩放松开状态，保证模式内鼠标完全暂停。"""
+        self._reset_volume_tracking()
+        self._pinch_smooth = None
+        self._pinch_applied = None
+        self.pinch_anchor = None
+        self._click_done_gesture = None
+        self._click_absent_since = None
+        self._thumb_up_since = None
+        self._stop_zoom(clock, reason)
+        if self._drag_active:
+            self._stop_drag(clock, reason)
+        self._reset_swipe_state()
+        self._two_absent_since = None
+
+    def _toggle_volume_mode(self, clock):
+        """Pointing_Up 长按 1 秒：开启/退出音量模式。
+
+        音量模式与捏合移动鼠标互斥：开启时先清掉指针捏合/拖动/滚动状态，
+        模式内只在拇指+食指捏住后按 d48 开合调系统音量，不会移动鼠标指针。
+        """
+        self.volume_mode = not self.volume_mode
+        if self.volume_mode:
+            self.brightness_mode = False
+            self.zoom_mode = False
+        self._reset_mode_gesture_states(clock, "volume_mode")
+        if self.volume_mode:
+            hint = ("捏住加音量 / 拉开减音量" if self.VOLUME_INVERT
+                    else "捏住减音量 / 拉开加音量")
+            self._toast(f"音量模式已开启 · {hint} · 单指朝上退出", CYAN, clock)
+            self._log(clock, "volume_mode_on", x=int(round(self.x)), y=int(round(self.y)))
+        else:
+            self._toast("音量模式已关闭 · 恢复鼠标手势控制", GRAY, clock)
+            self._log(clock, "volume_mode_off", x=int(round(self.x)), y=int(round(self.y)))
+
+    def _toggle_brightness_mode(self, clock):
+        """Middle_Up 竖中指长按 1 秒：开启/退出亮度模式。
+
+        亮度模式与音量模式互斥；调节方式与音量完全一致（先捏住拇指+食指激活，
+        保持捏住=亮度持续减、拉开=亮度持续加、中间距离停止），模式内鼠标指针/点击/滚动/拖动全部暂停。
+        """
+        if not self.brightness_mode:
+            has_b = getattr(self.backend, "has_brightness", None)
+            if callable(has_b):
+                try:
+                    if not has_b():
+                        self._toast("当前显示器不支持亮度调节", ORANGE, clock)
+                        self._log(clock, "brightness_unavailable")
+                        return
+                except Exception:
+                    pass
+        self.brightness_mode = not self.brightness_mode
+        if self.brightness_mode:
+            self.volume_mode = False
+            self.zoom_mode = False
+        self._reset_mode_gesture_states(clock, "brightness_mode")
+        if self.brightness_mode:
+            hint = ("捏住加亮度 / 拉开减亮度" if self.VOLUME_INVERT
+                    else "捏住减亮度 / 拉开加亮度")
+            self._toast(f"亮度模式已开启 · {hint} · 竖中指退出", AMBER, clock)
+            self._log(clock, "brightness_mode_on", x=int(round(self.x)), y=int(round(self.y)))
+        else:
+            self._toast("亮度模式已关闭 · 恢复鼠标手势控制", GRAY, clock)
+            self._log(clock, "brightness_mode_off", x=int(round(self.x)), y=int(round(self.y)))
+
+    def _toggle_zoom_mode(self, clock):
+        """Six_Up 六手势长按 1 秒：开启/退出缩放模式。
+
+        缩放模式与音量/亮度模式互斥；调节方式与音量完全一致（先捏住拇指+食指激活，
+        保持捏住=持续缩小、拉开=持续放大、中间距离停止），模式内鼠标指针/点击/滚动/拖动全部暂停。
+        每格通过 Ctrl+滚轮发给指针所在窗口。
+        """
+        self.zoom_mode = not self.zoom_mode
+        if self.zoom_mode:
+            self.volume_mode = False
+            self.brightness_mode = False
+        self._reset_mode_gesture_states(clock, "zoom_mode")
+        if self.zoom_mode:
+            hint = ("捏住放大 / 拉开缩小" if self.VOLUME_INVERT
+                    else "捏住缩小 / 拉开放大")
+            self._toast(f"缩放模式已开启 · {hint} · 六手势退出", MINT, clock)
+            self._log(clock, "zoom_mode_on", x=int(round(self.x)), y=int(round(self.y)))
+        else:
+            self._toast("缩放模式已关闭 · 恢复鼠标手势控制", GRAY, clock)
+            self._log(clock, "zoom_mode_off", x=int(round(self.x)), y=int(round(self.y)))
+
+    def _update_volume(self, lms, metrics, clock):
+        """音量模式内调节（与亮度/缩放共用 _update_level_adjust 状态机）。"""
+        self._update_level_adjust(lms, metrics, clock, "volume")
+
+    def _update_brightness(self, lms, metrics, clock):
+        """亮度模式内调节：捏住=亮度持续减，拉开=亮度持续加，中间停止（同音量）。"""
+        self._update_level_adjust(lms, metrics, clock, "brightness")
+
+    def _update_zoom(self, lms, metrics, clock):
+        """缩放模式内调节：捏住=持续缩小，拉开=持续放大，中间停止（同音量）。"""
+        self._update_level_adjust(lms, metrics, clock, "zoom")
+
+    def _update_level_adjust(self, lms, metrics, clock, kind: str):
+        """音量/亮度/缩放共用状态机：食指+拇指捏住 = 持续减；拉开 = 持续加（中间距离停止）。
+
+        - 进入模式后先捏住一次激活，避免进入时的手型被当成“拉开”让数值突然增大；
+        - 激活后保持捏住 → 按各自速度间隔（VOLUME/BRIGHTNESS/ZOOM_TICK_INTERVAL）发一格减；
+          拉开 → 立即发一格并持续加；
+        - 两指距离处在中间区间时停止，不需要反复开合；
+        - 手离开画面或握拳（r8 过小）解除激活，回来重新捏住即可；
+        - VOLUME_INVERT=True 时方向反转（控制面板「开合反转」，音量/亮度/缩放共用）。
+        """
+        is_brightness = (kind == "brightness")
+        is_zoom = (kind == "zoom")
+        label = "亮度" if is_brightness else ("缩放" if is_zoom else "音量")
+        base_color = AMBER if is_brightness else (MINT if is_zoom else CYAN)
+        if not lms or not metrics:
+            self._reset_volume_tracking()
+            return
+        d48 = float(metrics.get("d48", 0.0))
+        r8 = float(metrics.get("r8", 0.0))
+        if r8 < self.VOLUME_R8_MIN:
+            self._volume_state = 0
+            self._volume_last_tick_time = None
+            return
+        pinch_pose = (self.raw_pose == "pinch" or self.stable_pose == "pinch")
+        pinch_enter = pinch_pose and d48 <= self.VOLUME_PINCH_D48
+        if not self._volume_armed:
+            if not pinch_enter:
+                return
+            # 首次捏住：只激活，不立刻生效（过一个间隔再开始减，避免想调大时轻捏先减一格）
+            self._volume_armed = True
+            self._volume_state = -1
+            self._volume_last_tick_time = clock
+            self._toast(f"已捏住 · 保持即调{label}", base_color, clock)
+            self._log(clock, f"{kind}_ready", d48=round(d48, 3))
+            return
+
+        state = self._volume_state
+        if state == -1:
+            if d48 <= self.VOLUME_PINCH_RELEASE_D48:
+                new_state = -1
+            elif d48 >= self.VOLUME_OPEN_D48:
+                new_state = 1
+            else:
+                new_state = 0
+        elif state == 1:
+            if d48 >= self.VOLUME_OPEN_RELEASE_D48:
+                new_state = 1
+            elif pinch_enter or (pinch_pose and d48 <= self.VOLUME_PINCH_RELEASE_D48):
+                new_state = -1
+            else:
+                new_state = 0
+        else:
+            if pinch_enter:
+                new_state = -1
+            elif d48 >= self.VOLUME_OPEN_D48:
+                new_state = 1
+            else:
+                new_state = 0
+
+        if new_state != state:
+            self._volume_state = new_state
+            if new_state == -1:
+                self._volume_last_tick_time = clock
+                self._log(clock, f"{kind}_down_hold", d48=round(d48, 3))
+                return
+            if new_state == 1:
+                self._volume_last_tick_time = None   # 拉开后立即触发第一格
+                self._log(clock, f"{kind}_up_hold", d48=round(d48, 3))
+            else:
+                self._volume_last_tick_time = None
+                return
+        if self._volume_state == 0:
+            return
+
+        if is_brightness:
+            interval = max(0.03, float(self.BRIGHTNESS_TICK_INTERVAL))
+        elif is_zoom:
+            interval = max(0.03, float(self.ZOOM_TICK_INTERVAL))
+        else:
+            interval = max(0.03, float(self.VOLUME_TICK_INTERVAL))
+        now = clock
+        last = self._volume_last_tick_time
+        if last is None:
+            ticks = 1
+            self._volume_last_tick_time = now
+        else:
+            elapsed = now - last
+            if elapsed < interval:
+                return
+            ticks = max(1, min(2, int(elapsed / interval)))
+            self._volume_last_tick_time = last + ticks * interval
+            if now - self._volume_last_tick_time > interval:
+                # 暂停/卡顿后只补当前格，不在恢复瞬间连续爆发
+                self._volume_last_tick_time = now
+        action_dir = -self._volume_state if self.VOLUME_INVERT else self._volume_state
+        if is_brightness:
+            key = "up" if action_dir > 0 else "down"
+            self.backend.brightness(action_dir, ticks)
+            self.brightness_counts[key] += ticks
+            self.last_brightness_direction = key
+            self.last_brightness_time = now
+            self._toast(f"亮度 {'+' if action_dir > 0 else '-'}",
+                        AMBER if action_dir > 0 else ORANGE, now)
+            self._log(now, f"{kind}_{key}", ticks=ticks, d48=round(d48, 3))
+        elif is_zoom:
+            key = "in" if action_dir > 0 else "out"
+            self.backend.zoom(action_dir, ticks)
+            self.zoom_counts[key] += ticks
+            self.last_zoom_direction = key
+            self.last_zoom_time = now
+            self._toast("放大" if action_dir > 0 else "缩小",
+                        MINT if action_dir > 0 else ORANGE, now)
+            self._log(now, f"zoom_{key}", ticks=ticks, d48=round(d48, 3))
+        else:
+            key = "up" if action_dir > 0 else "down"
+            self.backend.volume(action_dir, ticks)
+            self.volume_counts[key] += ticks
+            self.last_volume_direction = key
+            self.last_volume_time = now
+            self._toast(f"音量 {'+' if action_dir > 0 else '-'}", MINT if action_dir > 0 else ORANGE, now)
+            self._log(now, f"{kind}_{key}", ticks=ticks, d48=round(d48, 3))
 
     def _update_pinch_move(self, lms):
         fx = (lms[4][0] + lms[8][0]) / 2.0
@@ -1050,20 +1969,6 @@ class DynamicMouseController:
         self._swipe_paused = False
         self._fire_swipe(direction, clock)
 
-    def _fire_zoom(self, direction: int, clock):
-        self.backend.zoom(direction)
-        key = "in" if direction > 0 else "out"
-        self.zoom_counts[key] += 1
-        self.last_zoom_direction = key
-        self.last_zoom_time = clock
-        if direction > 0:
-            self._toast("点赞 · 按住放大（Ctrl + 滚轮↑）", MINT, clock)
-        else:
-            self._toast("倒赞 · 按住缩小（Ctrl + 滚轮↓）", ORANGE, clock)
-        self._log(clock, "zoom_" + key,
-                  gesture="Thumb_Up" if direction > 0 else "Thumb_Down",
-                  x=int(round(self.x)), y=int(round(self.y)))
-
     def base_victory_thresholds(self) -> dict:
         """默认 Victory 几何阈值（也作为个人化自适应边界/回退基准）。"""
         return {
@@ -1116,8 +2021,127 @@ class DynamicMouseController:
         ratio = r8 / max(r12, 1e-6)
         return thr["ratio_min"] <= ratio <= thr["ratio_max"]
 
+    def _middle_up_geometry(self, lms, metrics, allowed: bool = True) -> bool:
+        """竖起中指 Middle_Up 关键点几何判定（内置分类没有该标签，自研）。
+
+        要求：动态手势空闲（allowed=True，排除捏合移动时中指也常伸直造成的误判）；
+        中指伸直朝上（r12 大，且中指尖 y 明显高于中指根 MCP9，排除横向中指）；
+        食指/无名指/小指蜷起（r8/r16/r20 的最大值小）；拇指不做限制。
+        进入/保持用两组阈值滞回，避免边缘抖动；结果写入 _middle_up_active。
+        """
+        ok = False
+        if (allowed and self.MIDDLE_UP_GATE_ENABLED and lms is not None
+                and len(lms) >= 21 and metrics):
+            palm = max(float(metrics.get("palm", 0.0)), 1e-6)
+            r12 = float(metrics.get("r12", 0.0))
+            fold_max = max(float(metrics.get("r8", 0.0)),
+                           float(metrics.get("r16", 0.0)),
+                           float(metrics.get("r20", 0.0)))
+            up_dy = (float(lms[9][1]) - float(lms[12][1])) / palm
+            if self._middle_up_active:
+                ok = (r12 >= self.MIDDLE_UP_R12_KEEP
+                      and fold_max <= self.MIDDLE_UP_FOLD_MAX_KEEP
+                      and up_dy >= self.MIDDLE_UP_DY_MIN * 0.6)
+            else:
+                ok = (r12 >= self.MIDDLE_UP_R12_ON
+                      and fold_max <= self.MIDDLE_UP_FOLD_MAX_ON
+                      and up_dy >= self.MIDDLE_UP_DY_MIN)
+        self._middle_up_active = bool(ok)
+        return bool(ok)
+
+    def _six_up_geometry(self, lms, metrics, allowed: bool = True) -> bool:
+        """六手势 Six_Up 关键点几何判定（内置分类没有该标签，自研）。
+
+        要求：动态手势空闲（allowed=True）；拇指伸直（r4 大）+ 小指伸直（r20 大）+
+        食指/中指/无名指蜷起（max(r8,r12,r16) 小）+ 拇指与食指分开（d48 大，排除捏合/OK）。
+        不用朝向限制：手心/手背、横向/竖向的“六”都按相对长度判定；进入/保持两组阈值滞回。
+        结果写入 _six_up_active。
+        """
+        ok = False
+        if (allowed and self.SIX_UP_GATE_ENABLED and lms is not None
+                and len(lms) >= 21 and metrics):
+            r4 = float(metrics.get("r4", 0.0))
+            r20 = float(metrics.get("r20", 0.0))
+            d48 = float(metrics.get("d48", 0.0))
+            fold_max = max(float(metrics.get("r8", 0.0)),
+                           float(metrics.get("r12", 0.0)),
+                           float(metrics.get("r16", 0.0)))
+            if self._six_up_active:
+                ok = (r20 >= self.SIX_UP_R20_KEEP
+                      and r4 >= self.SIX_UP_R4_KEEP
+                      and fold_max <= self.SIX_UP_FOLD_MAX_KEEP
+                      and d48 >= self.SIX_UP_D48_KEEP
+                      and r20 >= fold_max * 1.02)
+            else:
+                ok = (r20 >= self.SIX_UP_R20_ON
+                      and r4 >= self.SIX_UP_R4_ON
+                      and fold_max <= self.SIX_UP_FOLD_MAX_ON
+                      and d48 >= self.SIX_UP_D48_ON
+                      and r20 >= fold_max * 1.10)
+        self._six_up_active = bool(ok)
+        return bool(ok)
+
+    def _four_fingers_geometry(self, lms, metrics) -> bool:
+        """四指伸直 + 大拇指贴合掌心的几何判定（自研，用于触发 Win+H 语音输入）。
+
+        四指（食/中/无名/小指）都伸直，且拇指尖靠近中指根/掌心（thumb tuck）。
+        进入/保持两组阈值滞回；同时用于 detect_pose 排除双指滚动误判（四指并拢时
+        ring_ratio 也可能低于 0.95，不能只靠双指规则）。
+        """
+        if (not self.FOUR_FINGERS_GATE_ENABLED or not lms or len(lms) < 21
+                or not metrics):
+            self._four_fingers_active = False
+            return False
+        palm = max(float(metrics.get("palm", _dist2(lms[0], lms[9]))), 1e-6)
+        r8 = float(metrics.get("r8", _dist2(lms[0], lms[8]) / palm))
+        r12 = float(metrics.get("r12", _dist2(lms[0], lms[12]) / palm))
+        r16 = float(metrics.get("r16", _dist2(lms[0], lms[16]) / palm))
+        r20 = float(metrics.get("r20", _dist2(lms[0], lms[20]) / palm))
+        cx = sum(float(lms[k][0]) for k in (0, 5, 9, 13, 17)) / 5.0
+        cy = sum(float(lms[k][1]) for k in (0, 5, 9, 13, 17)) / 5.0
+        tmid = _dist2(lms[4], lms[9]) / palm
+        tcen = _dist2(lms[4], (cx, cy)) / palm
+        if self._four_fingers_active:
+            ok = (r8 >= self.FOUR_FINGERS_R8_KEEP
+                  and r12 >= self.FOUR_FINGERS_R12_KEEP
+                  and r16 >= self.FOUR_FINGERS_R16_KEEP
+                  and r20 >= self.FOUR_FINGERS_R20_KEEP
+                  and tmid <= self.FOUR_FINGERS_THUMB_MID_KEEP
+                  and tcen <= self.FOUR_FINGERS_THUMB_CENTER_KEEP)
+        else:
+            ok = (r8 >= self.FOUR_FINGERS_R8_ON
+                  and r12 >= self.FOUR_FINGERS_R12_ON
+                  and r16 >= self.FOUR_FINGERS_R16_ON
+                  and r20 >= self.FOUR_FINGERS_R20_ON
+                  and tmid <= self.FOUR_FINGERS_THUMB_MID_ON
+                  and tcen <= self.FOUR_FINGERS_THUMB_CENTER_ON)
+        self._four_fingers_active = bool(ok)
+        return bool(ok)
+
+    def _thumb_up_geometry(self, lms, metrics, gesture: str = "Thumb_Up") -> bool:
+        """点赞 Thumb_Up 几何校验：拇指伸直、其余四指蜷起、拇指尖-食指分开、拇指朝上。
+
+        全部用相对距离与图像竖直方向判断，不依赖手心/手背朝向和内置分类标签；
+        手背朝镜头时 MediaPipe 经常漏检或把点赞判成别的标签，靠该几何仍能识别。
+        """
+        if not self.THUMB_UP_GATE_ENABLED or not lms or len(lms) < 21 or not metrics:
+            return False
+        palm = max(float(metrics.get("palm", _dist2(lms[0], lms[9]))), 1e-6)
+        r4 = _dist2(lms[0], lms[4]) / palm
+        f4max = max(_dist2(lms[0], lms[k]) / palm for k in (8, 12, 16, 20))
+        d48 = float(metrics.get("d48", _dist2(lms[4], lms[8]) / palm))
+        t_len = max(_dist2(lms[0], lms[4]), 1e-6)
+        t_dy = (float(lms[4][1]) - float(lms[0][1])) / t_len
+        if r4 < self.THUMB_UP_R4_MIN or f4max > self.THUMB_UP_F4_MAX:
+            return False
+        if f4max > r4 * self.THUMB_UP_F4_RATIO_MAX:
+            return False
+        if d48 < self.THUMB_UP_D48_MIN or d48 < r4 * self.THUMB_UP_D48_RATIO_MIN:
+            return False
+        return t_dy <= -self.THUMB_UP_DIR_MIN
+
     def _fire_static_click(self, click_btn: str, gesture: str, clock):
-        """静态手势单击：Victory=左键，ILoveYou=右键。"""
+        """静态手势点击：Victory=左键单击，ILoveYou=右键单击，Thumb_Up=左键双击。"""
         if click_btn == "right":
             self.backend.right_click()
             self.click_counts["right"] += 1
@@ -1125,6 +2149,14 @@ class DynamicMouseController:
             self.last_clicked_gesture = gesture
             self._toast("我爱你手势 · 右键单击", ROSE, clock)
             self._log(clock, "right_click", gesture=gesture,
+                      x=int(round(self.x)), y=int(round(self.y)))
+        elif click_btn == "double":
+            self.backend.double_click()
+            self.click_counts["double"] += 1
+            self.last_click_time = clock
+            self.last_clicked_gesture = gesture
+            self._toast("点赞 · 左键双击", MINT, clock)
+            self._log(clock, "double_click", gesture=gesture,
                       x=int(round(self.x)), y=int(round(self.y)))
         else:
             self.backend.left_click()
@@ -1135,35 +2167,33 @@ class DynamicMouseController:
             self._log(clock, "left_click", gesture=gesture,
                       x=int(round(self.x)), y=int(round(self.y)))
 
-    def _thumb_geometry(self, lms, gesture):
-        """点赞/倒赞几何校验：返回 (ok, metrics)。基于 21 个关键点，与内置分类标签互相印证。
+    def _start_voice_input(self, clock):
+        """四指手势保持达到时长：发送一次 Win+H 打开 Windows 语音输入。"""
+        if self.voice_input_active:
+            return
+        self.backend.win_h()
+        self.voice_input_active = True
+        self._voice_hold_since = None
+        self._voice_absent_since = None
+        self.voice_input_counts["start"] += 1
+        self._toast("语音输入 · 开始（Win+H）", SKY, clock)
+        self._log(clock, "voice_input_start", hotkey="Win+H")
+        if getattr(self.backend, "debug", False):
+            print("VOICEDBG start hotkey=Win+H", flush=True)
 
-        指标（都用掌长 dist(腕, 中指根) 归一化，抗远近）：
-          r4    = dist(腕, 拇指尖)            拇指伸直时大（≈1.7~2.6），蜷起/收拢时小（≤1.6）
-          f4max = max(dist(腕, 食/中/无名/小指尖))  四指蜷起时都小（≤1.2），伸出手指/张开手掌时大（≥1.6）
-          d48   = dist(拇指尖, 食指尖)        拇指张开时大（≥0.7），捏合/剪刀手时很小
-          t_dy  = (拇指尖.y - 腕.y) / dist(腕, 拇指尖)   图像坐标 y 向下：拇指朝上 < 0，朝下 > 0
-        """
-        if not lms or len(lms) < 21:
-            return False, None
-        palm = _dist2(lms[0], lms[9])
-        if palm < 1e-5:
-            return False, None
-        r4 = _dist2(lms[0], lms[4]) / palm
-        f4max = max(_dist2(lms[0], lms[k]) / palm for k in (8, 12, 16, 20))
-        d48 = _dist2(lms[4], lms[8]) / palm
-        t_len = max(_dist2(lms[0], lms[4]), 1e-6)
-        t_dy = (float(lms[4][1]) - float(lms[0][1])) / t_len
-        metrics = {"r4": round(r4, 3), "f4max": round(f4max, 3),
-                   "d48": round(d48, 3), "t_dy": round(t_dy, 3)}
-        ok = (r4 >= self.THUMB_R4_MIN and f4max <= self.THUMB_F4MAX and d48 >= self.THUMB_D48_MIN)
-        if ok and gesture == "Thumb_Up":
-            ok = t_dy <= -self.THUMB_DIR_MIN
-        elif ok and gesture == "Thumb_Down":
-            ok = t_dy >= self.THUMB_DIR_MIN
-        elif ok:
-            ok = False
-        return bool(ok), metrics
+    def _stop_voice_input(self, clock, reason: str = "released"):
+        """结束四指语音输入：再发一次 Win+H 关闭语音输入。"""
+        if not self.voice_input_active:
+            return
+        self.backend.win_h()
+        self.voice_input_active = False
+        self._voice_hold_since = None
+        self._voice_absent_since = None
+        self.voice_input_counts["stop"] += 1
+        self._toast("语音输入 · 已停止", GRAY, clock)
+        self._log(clock, "voice_input_stop", reason=reason, hotkey="Win+H")
+        if getattr(self.backend, "debug", False):
+            print(f"VOICEDBG stop reason={reason} hotkey=Win+H", flush=True)
 
     def _stop_zoom(self, clock, reason: str):
         if self._zoom_active is not None:
@@ -1225,23 +2255,29 @@ class DynamicMouseController:
         return max(0.0, min(1.0, (self.clock - self._hold_start) / duration))
 
     def _update_static(self, info, clock, allowed: bool):
-        """内置静态手势：标签 2 帧去抖（None 3 帧）；点赞/倒赞按住连续放大缩小，剪刀手左键单击，我爱你手势右键单击；
-        张开手掌（Open_Palm）按住 OPEN_PALM_HOLD_S 秒 = Win+Tab 展示后台任务，握拳（Closed_Fist）按住 CLOSED_FIST_HOLD_S 秒 = Win+D 显示桌面（时长可分别配置）。
-
-        放大/缩小不直接跟着 static_gesture 标签走，而是「标签 + 几何」逐帧判定：
-          - 每帧要求标签是 Thumb_Up/Thumb_Down 且 _thumb_geometry 通过（动态手势占用时不算）；
-          - 连续 ZOOM_ENTER_N 帧成立才进入并立刻触发 1 次，之后按住每 ZOOM_REPEAT_S 触发 1 次；
-          - 激活期间只要有一帧不成立（标签换了 / 闪烁 / 几何不像 / 动态手势占用）就累计
-            _zoom_miss，连续 ZOOM_RELEASE_N 帧不成立立即退出 —— 不再等“连续 3 帧 None”，
-            所以手势停下后分类器残留旧标签或 None/Thumb 闪烁都不会让缩放继续。
+        """静态手势：标签 2 帧去抖（None 3 帧）；剪刀手左键单击，我爱你手势右键单击，点赞左键双击；
+        张开手掌（Open_Palm）按住 OPEN_PALM_HOLD_S 秒 = Win+Tab 展示后台任务，握拳（Closed_Fist）按住 CLOSED_FIST_HOLD_S 秒 = Win+D 显示桌面；
+        单指朝上（Pointing_Up）按住 VOLUME_MODE_HOLD_S 秒 = 开启/退出音量模式；
+        竖起中指（Middle_Up，自研几何）按住 BRIGHTNESS_MODE_HOLD_S 秒 = 开启/退出亮度模式；
+        六手势（Six_Up，自研几何：拇指+小指伸出）按住 ZOOM_MODE_HOLD_S 秒 = 开启/退出缩放模式；
+        四指伸直+拇指贴掌（Four_Fingers，自研几何）按住 FOUR_FINGERS_HOLD_S 秒 = 开启 Windows 语音输入（Win+H），
+        持续保持手势期间一直输入，松开后延迟 FOUR_FINGERS_RELEASE_S 停止。
+        音量/亮度/缩放模式下只保留各自的开关手势长按退出；点击/其他长按/动态鼠标手势全部暂停。
         """
         g = (info.get("gesture", "None") if info else "None") or "None"
         lms = info.get("landmarks") if info else None
         self.static_score = float(info.get("score", 0.0)) if info else 0.0
+        mode_active = self.volume_mode or self.brightness_mode or self.zoom_mode
         # 剪刀手几何校验：标签 None 时用 V 几何补位；内置标签 Victory 且 V 几何通过时可用于
         # 双指占位（allowed=False）下的点击豁免（见 VICTORY_TRUST_LABEL）。
         vic_geo = bool(self.VICTORY_GATE_ENABLED and self._victory_geometry(self.metrics))
-        if self.adaptive_tuner is not None:
+        thumb_geo = bool(self._thumb_up_geometry(lms, self.metrics, g))
+        four_geo = bool(self._four_fingers_geometry(lms, self.metrics))
+        # 竖中指/六手势几何（自研）：内置分类没有这两个标签，命中时直接覆盖 eff；
+        # 两者与剪刀手互斥（剪刀手要求食指伸直，竖中指要求食指蜷起，六手势要求食指+中指+无名指蜷起）。
+        middle_geo = bool(self._middle_up_geometry(lms, self.metrics, allowed=allowed))
+        six_geo = bool(self._six_up_geometry(lms, self.metrics, allowed=allowed))
+        if self.adaptive_tuner is not None and not self.volume_mode and not self.brightness_mode and not self.zoom_mode:
             try:
                 changed = self.adaptive_tuner.observe_frame(
                     self.metrics, g, allowed=allowed, has_hand=bool(lms),
@@ -1251,7 +2287,12 @@ class DynamicMouseController:
             except Exception:
                 pass
         v_geo = bool(vic_geo and g == "None")
-        eff = "Victory" if v_geo else g
+        # 点赞标签必须通过几何校验才算有效（避免分类残留/放松手型被当成点赞）；
+        # 手背朝镜头时内置标签可能漏成 None/Thumb_Down，只要几何明确是“点赞”就直接覆盖 eff。
+        g_eff = "None" if (g == "Thumb_Up" and self.THUMB_UP_GATE_ENABLED and not thumb_geo) else g
+        eff = ("Four_Fingers" if (four_geo and not mode_active) else
+               ("Six_Up" if six_geo else ("Middle_Up" if middle_geo else
+                ("Victory" if v_geo else ("Thumb_Up" if thumb_geo else g_eff)))))
         if eff == self._static_last_raw:
             self._static_raw_count += 1
         else:
@@ -1261,15 +2302,31 @@ class DynamicMouseController:
         if self._static_raw_count >= need and self.static_gesture != eff:
             self.static_gesture = eff
 
-        # ---- 剪刀手左键 / 我爱你手势右键：点击“待发锁存” ----
+        # ---- 剪刀手左键 / 我爱你手势右键 / 点赞左键双击：点击“待发锁存” ----
         # 旧逻辑只在 static_gesture 跳变那一帧尝试点击：那一帧若动态手势占用（allowed=False，如
         # 双指宽限期 / raw=two_finger 的过渡帧）或冷却中，这次点击就被永久吞掉（实机日志 21/41 个
         # V 保持段因此没点）。现在条件不满足时先挂起，allowed 恢复且冷却结束立即点；
-        # 一次按住只点一次，连续无 V 证据 ≥ CLICK_REARM_S（松开/放下手）后才重新武装。
-        click_btn = self.STATIC_CLICK.get(self.static_gesture)
+        # 一次按住只点一次，连续无手势证据 ≥ CLICK_REARM_S（松开/放下手）后才重新武装。
+        click_btn = None if (self.volume_mode or self.brightness_mode or self.zoom_mode) else self.STATIC_CLICK.get(self.static_gesture)
         if click_btn:
-            has_ev = (g == self.static_gesture) or (
-                self.static_gesture == "Victory" and v_geo)
+            if self.static_gesture == "Thumb_Up":
+                # 点赞双击只看几何（手心/手背都适用），不再要求内置分类必须给 Thumb_Up 标签
+                has_ev = thumb_geo
+            else:
+                has_ev = (g == self.static_gesture) or (
+                    self.static_gesture == "Victory" and v_geo)
+            # 点赞确认：必须动态层空闲（allowed）下连续满足 THUMB_UP_HOLD_S 才允许触发；
+            # 双指/捏合松手瞬间的短暂 Thumb_Up 标签不累计，避免误双击。
+            thumb_ready = False
+            if self.static_gesture == "Thumb_Up":
+                if has_ev and allowed:
+                    if self._thumb_up_since is None:
+                        self._thumb_up_since = clock
+                    thumb_ready = (clock - self._thumb_up_since) >= self.THUMB_UP_HOLD_S
+                else:
+                    self._thumb_up_since = None
+            else:
+                self._thumb_up_since = None
             if has_ev:
                 if (self._click_done_gesture == self.static_gesture
                         and self._click_absent_since is not None
@@ -1280,7 +2337,10 @@ class DynamicMouseController:
                 # （滚动保持/宽限期），也允许左键单击（见 VICTORY_TRUST_LABEL 注释里的日志标定）
                 trusted = bool(self.VICTORY_TRUST_LABEL and self.static_gesture == "Victory"
                                and g == "Victory" and vic_geo)
-                if (self._click_done_gesture != self.static_gesture and (allowed or trusted)
+                allow_fire = (trusted if click_btn != "double" else False) or allowed
+                if click_btn == "double":
+                    allow_fire = allow_fire and thumb_ready
+                if (self._click_done_gesture != self.static_gesture and allow_fire
                         and clock - self.last_click_time >= self.CLICK_COOLDOWN_S):
                     self._fire_static_click(click_btn, self.static_gesture, clock)
                     self._click_done_gesture = self.static_gesture
@@ -1289,11 +2349,45 @@ class DynamicMouseController:
         else:
             self._click_done_gesture = None
             self._click_absent_since = None
+            self._thumb_up_since = None
 
-        # ---- 静态手势长按 → 系统快捷键（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面） ----
-        # 计时基于去抖后的 static_gesture 连续保持时长：标签一变 / 动态手势占用（allowed=False）/ 松开即清零重新计；
-        # 两个动作各用独立的保持时间；一次按住只触发一次（_hold_fired），触发后继续按住不重复，必须松开或换手势后重新计时
-        hold_spec = self.STATIC_HOLD.get(self.static_gesture) if allowed else None
+        # ---- 四指伸直 + 拇指贴掌：按住开启 Windows 语音输入（Win+H），保持手势持续输入，松开停止 ----
+        # 只在动态空闲（allowed）时开始计时；开启后若手势短暂抖动/丢帧，用 FOUR_FINGERS_RELEASE_S 容忍，
+        # 超时才发第二次 Win+H 关闭；若切换成其它静态手势或动态手势则立即停止。
+        four_ev = bool(four_geo and self.static_gesture == "Four_Fingers"
+                       and not mode_active and (allowed or self.voice_input_active))
+        if four_ev:
+            self._voice_absent_since = None
+            if self.voice_input_active:
+                self._voice_hold_since = None
+            else:
+                if self._voice_hold_since is None:
+                    self._voice_hold_since = clock
+                elif (clock - self._voice_hold_since) >= self.FOUR_FINGERS_HOLD_S:
+                    self._start_voice_input(clock)
+        else:
+            self._voice_hold_since = None
+            if self.voice_input_active:
+                if mode_active or not allowed or self.static_gesture not in ("None", "Four_Fingers"):
+                    self._stop_voice_input(clock, "gesture_changed")
+                elif self._voice_absent_since is None:
+                    self._voice_absent_since = clock
+                elif (clock - self._voice_absent_since) >= self.FOUR_FINGERS_RELEASE_S:
+                    self._stop_voice_input(clock, "released")
+
+        # ---- 静态手势长按 → 系统快捷键 / 音量·亮度·缩放模式开关 ----
+        # 音量模式内只允许 Pointing_Up 长按退出；亮度模式内只允许 Middle_Up 长按退出；
+        # 缩放模式内只允许 Six_Up 长按退出；都不依赖 allowed（避免退出时被手型分类挡住）；
+        # 正常模式下上述手势长按 1 秒进入对应模式，Open_Palm/Closed_Fist 长按保持原动作。
+        if self.volume_mode:
+            hold_g = "Pointing_Up" if self.static_gesture == "Pointing_Up" else None
+        elif self.brightness_mode:
+            hold_g = "Middle_Up" if self.static_gesture == "Middle_Up" else None
+        elif self.zoom_mode:
+            hold_g = "Six_Up" if self.static_gesture == "Six_Up" else None
+        else:
+            hold_g = self.static_gesture if allowed else None
+        hold_spec = self.STATIC_HOLD.get(hold_g) if hold_g else None
         if hold_spec is not None:
             if self._hold_gesture != self.static_gesture:
                 self._hold_gesture = self.static_gesture
@@ -1303,59 +2397,45 @@ class DynamicMouseController:
                 self._hold_fired = True
                 self.last_hold_fire_time = clock
                 self.last_hold_fire_gesture = self.static_gesture
-                self.hold_counts[hold_spec["action"]] += 1
-                getattr(self.backend, hold_spec["action"])()
-                self._toast(f"{hold_spec['cn']} · {hold_spec['hotkey']}", hold_spec["color"], clock)
-                self._log(clock, hold_spec["action"], gesture=self.static_gesture,
-                          x=int(round(self.x)), y=int(round(self.y)))
+                action = hold_spec["action"]
+                self.hold_counts[action] += 1
+                if action == "toggle_volume_mode":
+                    self._toggle_volume_mode(clock)
+                elif action == "toggle_brightness_mode":
+                    self._toggle_brightness_mode(clock)
+                elif action == "toggle_zoom_mode":
+                    self._toggle_zoom_mode(clock)
+                else:
+                    getattr(self.backend, action)()
+                    self._toast(f"{hold_spec['cn']} · {hold_spec['hotkey']}", hold_spec["color"], clock)
+                    self._log(clock, action, gesture=self.static_gesture,
+                              x=int(round(self.x)), y=int(round(self.y)))
         else:
             self._hold_gesture = None
             self._hold_start = 0.0
             self._hold_fired = False
 
-        # ---- 点赞 / 倒赞：按住放大 / 缩小（标签 + 几何校验，进入/退出滞回） ----
+        # 旧版点赞/倒赞按住缩放已移除：现在缩放由六手势进入“缩放模式”后用捏合/拉开调节。
         self.thumb_metrics = None
-        if not allowed:
-            # 动态手势占用期间静态缩放立即停止（与旧逻辑一致）
-            self._stop_zoom(clock, "dynamic")
-            return
-        z = self.STATIC_ZOOM.get(g)
-        zoom_ok = False
-        if z is not None:
-            if self.STATIC_ZOOM_GATE:
-                zoom_ok, self.thumb_metrics = self._thumb_geometry(lms, g)
-            else:
-                zoom_ok = True
-        if zoom_ok:
-            if self._zoom_cand == z:
-                self._zoom_cand_count += 1
-            else:
-                self._zoom_cand = z
-                self._zoom_cand_count = 1
-            self._zoom_miss = 0
-            if self._zoom_active != z:
-                if self._zoom_cand_count >= self.ZOOM_ENTER_N:
-                    self._zoom_active = z
-                    self._fire_zoom(z, clock)
-                    self._zoom_next_fire = clock + self.ZOOM_FIRST_DELAY_S
-            elif clock >= self._zoom_next_fire:
-                self._fire_zoom(z, clock)
-                self._zoom_next_fire = clock + self.ZOOM_REPEAT_S
-        else:
-            self._zoom_cand = None
-            self._zoom_cand_count = 0
-            if self._zoom_active is not None:
-                self._zoom_miss += 1
-                if self._zoom_miss >= self.ZOOM_RELEASE_N:
-                    self._stop_zoom(clock, "not_thumb")
 
     def update(self, info, ts_ms: int):
         clock = ts_ms / 1000.0
         self.clock = clock
         lms = info["landmarks"] if info else None
         raw_pose, metrics = self.detect_pose(lms)
-        self.raw_pose = raw_pose
         self.metrics = metrics
+        # 已取消接管：只保留预览识别，不驱动任何鼠标/键盘/调节模式动作
+        if not self.takeover_enabled:
+            self.raw_pose = "None"
+            self.stable_pose = "None"
+            self.static_gesture = "None"
+            self.static_score = 0.0
+            self._hold_gesture = None
+            self._hold_fired = False
+            self._voice_hold_since = None
+            self._voice_absent_since = None
+            return "None"
+        self.raw_pose = raw_pose
 
         # 2 帧去抖
         if raw_pose == self._last_raw:
@@ -1367,7 +2447,8 @@ class DynamicMouseController:
             self._two_grace = 0
         if raw_pose == "five_pinch":
             self._five_grace = 0
-        if self._raw_count >= 2 and self.stable_pose != raw_pose:
+        need_raw = self.TWO_ENTER_FRAMES if raw_pose == "two_finger" else 2
+        if self._raw_count >= need_raw and self.stable_pose != raw_pose:
             # 手仍在画面内、只是分类短暂抖动（运动模糊/阈值边缘）时，双指状态保留最多 8 帧；
             # 手离开画面（lms 为空）或变成捏合手型时不宽限，避免状态残留
             if (self.stable_pose == "two_finger" and raw_pose == "None"
@@ -1393,6 +2474,33 @@ class DynamicMouseController:
                 and clock - self._two_absent_since > self.TWO_ABSENT_KEEP_S):
             self._reset_swipe_state()
             self._two_absent_since = None
+
+        # ---- 音量/亮度/缩放模式：与鼠标指针手势完全互斥 ----
+        # 音量模式只跟踪拇指+食指捏住/拉开调音量（Pointing_Up 长按退出）；
+        # 亮度模式用同一套捏住/拉开调亮度（Middle_Up 长按退出）；
+        # 缩放模式用同一套捏住/拉开调缩放（Six_Up 长按退出）；
+        # 模式内捏合移动鼠标、五指拖动、双指滚动、点击/缩放全部暂停。
+        if self.volume_mode or self.brightness_mode or self.zoom_mode:
+            mode_name = ("zoom_mode" if self.zoom_mode else
+                         ("brightness_mode" if self.brightness_mode else "volume_mode"))
+            self._pinch_smooth = None
+            self._pinch_applied = None
+            self.pinch_anchor = None
+            self._drag_smooth = None
+            self._drag_applied = None
+            if self._drag_active:
+                self._stop_drag(clock, mode_name)
+            self._reset_swipe_state()
+            if self.zoom_mode:
+                self._update_zoom(lms, metrics, clock)
+            elif self.brightness_mode:
+                self._update_brightness(lms, metrics, clock)
+            else:
+                self._update_volume(lms, metrics, clock)
+            if self.STATIC_GESTURES_ENABLED:
+                self._update_static(info, clock,
+                                    allowed=(self.stable_pose == "None" and raw_pose == "None"))
+            return self.stable_pose
 
         # 捏合移动只在“稳定捏合 + 当前帧仍是捏合手型”时生效：
         # 松开的第 1 帧就立即停止，避免去抖延迟期间用松开后的手部位置拖动指针
@@ -1437,10 +2545,17 @@ class DynamicMouseController:
             "counts": dict(self.backend.counts),
             "swipe_counts": dict(self.swipe_counts),
             "static_gesture": self.static_gesture,
-            "static_zoom_gate": bool(self.STATIC_ZOOM_GATE),
+            "six_up_gate": bool(self.SIX_UP_GATE_ENABLED),
             "click_counts": dict(self.click_counts),
             "hold_counts": dict(self.hold_counts),
+            "voice_input_active": bool(self.voice_input_active),
+            "voice_input_counts": dict(self.voice_input_counts),
             "zoom_counts": dict(self.zoom_counts),
+            "volume_mode": bool(self.volume_mode),
+            "volume_counts": dict(self.volume_counts),
+            "brightness_mode": bool(self.brightness_mode),
+            "brightness_counts": dict(self.brightness_counts),
+            "zoom_mode": bool(self.zoom_mode),
             "drag_counts": dict(self.drag_counts),
             "five_pinch_enabled": bool(self.FIVE_PINCH_ENABLED),
             "swipe_steps": self.swipe_steps,
@@ -1456,19 +2571,23 @@ class DynamicMouseController:
 
 
 class FallbackHandDetector:
-    """主通路（LIVE_STREAM，检测阈值 0.5）没检出人手时的回退，专救“双指朝下”类漏检姿态。
+    """主通路（LIVE_STREAM，检测阈值 0.5）没检出人手时的回退，专救手背朝镜头/低对比导致的漏检。
 
     背景（2026-12-22 用用户 3 张双指朝下截图实测）：把截图贴到 960×540 真实背景上，手部尺寸
     140~520px 时主通路检出率只有 22%（手背朝镜头+指尖朝下时 MediaPipe 手掌检测频繁漏检）；
     漏检帧会不断打断双指状态、清掉滑动原点，表现就是“向下滑不动”。
     做法：低阈值 IMAGE 识别器（0.15/0.15）+ 旋转帧（0°/180°/270°/90° 轮流优先）重检，
-    只接受几何判定为 two_finger 的结果 —— 低阈值误检不会驱动鼠标指针或误触发静态手势。
+    只接受几何判定为 two_finger、点赞 Thumb_Up、竖中指 Middle_Up、六手势 Six_Up、四指语音 Four_Fingers（以及调节模式内的 pinch）的结果 —— 低阈值
+    误检不会驱动鼠标指针或误触发静态手势。
+    手背朝镜头时主通路可能一直漏检，所以无手空闲时也会低频探测（每 IDLE_PROBE_INTERVAL_S 秒一次、
+    四个旋转角度全试）；一旦命中就进入常规连续回退窗口。
     """
     ROTATIONS = (0, 180, 270, 90)
-    FALLBACK_MAX_TRIES = 2      # 每帧最多做几次旋转推理（空画面时控制开销）
-    FALLBACK_KEEP_S = 1.5       # 主/回退通路最近一次看到手后的有效时长（秒），超过后暂停回退
+    FALLBACK_MAX_TRIES = 2      # 常规回退每帧最多做几次旋转推理（空画面时控制开销）
+    FALLBACK_KEEP_S = 1.5       # 主/回退通路最近一次看到手后的有效时长（秒），超过后转入低频空闲探测
+    IDLE_PROBE_INTERVAL_S = 0.20  # 最近没有手时的低频探测间隔（秒）
 
-    def __init__(self, model_path: str, det_conf: float = 0.15, pres_conf: float = 0.15):
+    def __init__(self, model_path: str, det_conf: float = 0.10, pres_conf: float = 0.10):
         options = vision.GestureRecognizerOptions(
             base_options=mp_tasks.BaseOptions(model_asset_path=model_path),
             running_mode=vision.RunningMode.IMAGE,
@@ -1483,6 +2602,11 @@ class FallbackHandDetector:
         self.calls = 0          # 触发回退的帧数
         self.inferences = 0     # 回退推理次数
         self.hits = 0           # 回退成功接管的帧数
+        self.middle_up_hits = 0 # 回退救回的竖中指帧数
+        self.six_up_hits = 0    # 回退救回的六手势帧数
+        self.thumb_up_hits = 0  # 回退救回的点赞（手背朝镜头）帧数
+        self.four_fingers_hits = 0  # 回退救回的四指语音输入手势帧数
+        self.pinch_hits = 0     # 调节模式内回退救回的捏合帧数
 
     @staticmethod
     def _rotate(frame: np.ndarray, rot: int) -> np.ndarray:
@@ -1510,12 +2634,14 @@ class FallbackHandDetector:
             out.append((x, y, z))
         return out
 
-    def detect(self, frame: np.ndarray, ts: int):
-        """返回与 rs.parse_result 同结构的 info（仅 two_finger 结果）或 None。"""
+    def detect(self, frame: np.ndarray, ts: int, max_tries: int | None = None,
+               accept_pinch: bool = False):
+        """返回与 rs.parse_result 同结构的 info（仅 two_finger / Middle_Up / Six_Up / Four_Fingers / 模式内 pinch）或 None。"""
         self.calls += 1
         n = len(self.ROTATIONS)
-        order = [(self._pref + k) % n for k in range(min(self.FALLBACK_MAX_TRIES, n))]
-        hit_idx = None
+        tries = self.FALLBACK_MAX_TRIES if max_tries is None else max(1, min(int(max_tries), n))
+        order = [(self._pref + k) % n for k in range(tries)]
+        hit = None
         for idx in order:
             rot = self.ROTATIONS[idx]
             img = self._rotate(frame, rot)
@@ -1526,23 +2652,82 @@ class FallbackHandDetector:
                 continue
             lms = [(float(p.x), float(p.y), float(p.z)) for p in res.hand_landmarks[0]]
             mapped = self._map_back(lms, rot)
-            raw, _ = self._judge.detect_pose(mapped)
-            if raw != "two_finger":
+            raw, metrics = self._judge.detect_pose(mapped)
+            is_two = (raw == "two_finger")
+            is_pinch = bool(accept_pinch and raw == "pinch")
+            is_thumb = False
+            is_middle = False
+            is_six = False
+            is_four = False
+            if not is_two and not is_pinch:
+                # 四指伸直+拇指贴掌（语音输入手势）：手背视角也复用它，命中后返回 gesture=None，
+                # 由 controller._update_static 用同一套几何复核并驱动语音输入状态机。
+                is_four = self._judge._four_fingers_geometry(mapped, metrics)
+            if not is_two and not is_pinch and not is_four:
+                # 手背朝镜头时关键点位置略偏/内置标签会漏成 None 或 Thumb_Down：
+                # 先用纯几何判断点赞（拇指伸+四指蜷+拇指朝上），再判竖中指/六手势。
+                is_thumb = self._judge._thumb_up_geometry(mapped, metrics)
+            if not is_two and not is_pinch and not is_four and not is_thumb:
+                # 手背朝镜头时关键点位置略偏，仍用与主通路相同的竖中指/六手势几何（带滞回）判定
+                is_middle = self._judge._middle_up_geometry(mapped, metrics, allowed=True)
+                if not is_middle:
+                    is_six = self._judge._six_up_geometry(mapped, metrics, allowed=True)
+                else:
+                    self._judge._six_up_active = False
+            else:
+                self._judge._middle_up_active = False
+                self._judge._six_up_active = False
+            if not (is_two or is_middle or is_six or is_pinch or is_thumb or is_four):
                 continue
-            hit_idx = idx
-            g = res.gestures[0][0].category_name if (res.gestures and res.gestures[0]) else "None"
-            sc = float(res.gestures[0][0].score) if (res.gestures and res.gestures[0]) else 0.0
-            self.hits += 1
-            self._pref = idx
-            return {"ts": ts, "gesture": g or "None", "score": sc, "landmarks": mapped,
-                    "hands": 1, "fallback_rot": rot}
-        if hit_idx is None:
+            hit = (idx, rot, mapped, res, raw, metrics, is_middle, is_six, is_pinch, is_thumb, is_four)
+            break
+        if hit is None:
+            self._judge._middle_up_active = False
+            self._judge._six_up_active = False
             # 都没命中：优先旋转往后挪一格，下次先试别的角度（不锁死在失败角度上）
             self._pref = (self._pref + 1) % n
-        return None
+            return None
+        idx, rot, mapped, res, raw, metrics, is_middle, is_six, is_pinch, is_thumb, is_four = hit
+        self.hits += 1
+        self._pref = idx
+        g = res.gestures[0][0].category_name if (res.gestures and res.gestures[0]) else "None"
+        sc = float(res.gestures[0][0].score) if (res.gestures and res.gestures[0]) else 0.0
+        if is_four:
+            # gesture 留 None：让 controller._update_static 用自己的几何复核四指语音输入手势
+            gesture = "None"
+            kind = "four_fingers"
+            self.four_fingers_hits += 1
+        elif is_thumb:
+            # 回退已用几何确认是点赞，直接给 Thumb_Up 标签（后续 controller 还会用几何复核+保持0.3s）
+            gesture = "Thumb_Up"
+            kind = "thumb_up"
+            self.thumb_up_hits += 1
+        elif is_middle:
+            # gesture 留 None：让 controller._update_static 用自己的几何复核，避免低阈值标签直接触发别的静态手势
+            gesture = "None"
+            kind = "middle_up"
+            self.middle_up_hits += 1
+        elif is_six:
+            gesture = "None"
+            kind = "six_up"
+            self.six_up_hits += 1
+        elif is_pinch:
+            gesture = "None"
+            kind = "pinch"
+            self.pinch_hits += 1
+        else:
+            gesture = g or "None"
+            kind = "two_finger"
+        return {"ts": ts, "gesture": gesture, "score": sc, "landmarks": mapped,
+                "hands": 1, "fallback_rot": rot, "fallback_kind": kind}
 
     def summary(self):
-        return {"calls": self.calls, "inferences": self.inferences, "hits": self.hits}
+        return {"calls": self.calls, "inferences": self.inferences, "hits": self.hits,
+                "middle_up_hits": self.middle_up_hits, "six_up_hits": self.six_up_hits,
+                "thumb_up_hits": self.thumb_up_hits,
+                "four_fingers_hits": self.four_fingers_hits,
+                "pinch_hits": self.pinch_hits,
+                "idle_probe_interval_s": self.IDLE_PROBE_INTERVAL_S}
 
 
 # ---------------------------------------------------------------------------
@@ -1656,23 +2841,37 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     px0 = w - int(18 * s) - panel_w
     py0 = int(96 * s)
     # 竖向预算：960x540 窗口（s=1）里面板从 py0=96 到画面底 540 只剩 444px：
-    # 动态 3 行（双行）+ 滚动图例 2×2 + 静态 6 行（单行：点赞/倒赞/剪刀手/我爱你/张开手掌/握拳）
-    # 38+3*41+22+2*18+24+6*25+24 = 417 → 底 513 < 540，不裁切
-    header_h = int(38 * s)
+    # 动态 3 行（双行）+ 滚动图例 2×2 + 静态 9 行（含四指语音输入），
+    # 压缩标题/图例/静态行高后：36+3*41+20+2*16+22+9*20+24 = 437 → 底 533 < 540，不裁切
+    header_h = int(36 * s)
     row_h = int(41 * s)
-    legend_title_h = int(22 * s)
-    legend_row_h = int(18 * s)
-    static_title_h = int(24 * s)
-    static_row_h = int(25 * s)
+    legend_title_h = int(20 * s)
+    legend_row_h = int(16 * s)
+    static_title_h = int(22 * s)
+    static_row_h = int(20 * s)
     panel_h = (header_h + 3 * row_h + legend_title_h + 2 * legend_row_h
-               + static_title_h + 6 * static_row_h + int(24 * s))
+               + static_title_h + 9 * static_row_h + int(24 * s))
     d.rounded_rectangle([px0, py0, px0 + panel_w, py0 + panel_h], radius=int(14 * s),
                         fill=(8, 14, 22, 204), outline=(*CYAN, 190), width=max(1, int(2 * s)))
     d.text((px0 + int(16 * s), py0 + int(9 * s)), "动态手势 · DYNAMIC",
            font=rs.font(rs.FONT_BOLD, 18 * s), fill=(255, 255, 255, 255))
 
-    status = "鼠标已接管" if control_enabled else "模拟模式"
-    status_color = ORANGE if control_enabled else (150, 172, 194)
+    volume_mode = bool(getattr(controller, "volume_mode", False))
+    brightness_mode = bool(getattr(controller, "brightness_mode", False))
+    zoom_mode = bool(getattr(controller, "zoom_mode", False))
+    mode_active = volume_mode or brightness_mode or zoom_mode
+    if volume_mode:
+        status = "音量模式"
+        status_color = CYAN
+    elif brightness_mode:
+        status = "亮度模式"
+        status_color = AMBER
+    elif zoom_mode:
+        status = "缩放模式"
+        status_color = MINT
+    else:
+        status = "鼠标已接管" if control_enabled else "模拟模式"
+        status_color = ORANGE if control_enabled else (150, 172, 194)
     sf = rs.font(rs.FONT_BOLD, 13 * s)
     stb = d.textbbox((0, 0), status, font=sf)
     stw = stb[2] - stb[0]
@@ -1682,10 +2881,18 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     d.rounded_rectangle([sx0, py0 + int(8 * s), sx1, py0 + int(36 * s)], radius=int(14 * s),
                         fill=(20, 30, 44, 245), outline=(*status_color, 255), width=max(1, int(1.6 * s)))
     d.text((sx0 + int(11 * s), py0 + int(12 * s)), status, font=sf,
-           fill=(255, 235, 220, 255) if control_enabled else (228, 238, 248, 255))
+           fill=(255, 235, 220, 255) if (control_enabled and not mode_active) else (228, 238, 248, 255))
 
     rows = [
-        ("pinch", "拇指 + 食指捏合", "捏住移动鼠标 · 松开停止", MINT),
+        ("pinch", "拇指 + 食指捏合",
+         (("捏住加音量 · 拉开减音量 · 指针暂停" if getattr(controller, "VOLUME_INVERT", False)
+           else "捏住减音量 · 拉开加音量 · 指针暂停") if volume_mode else
+          ("捏住加亮度 · 拉开减亮度 · 指针暂停" if getattr(controller, "VOLUME_INVERT", False)
+           else "捏住减亮度 · 拉开加亮度 · 指针暂停") if brightness_mode else
+          ("捏住放大 · 拉开缩小 · 指针暂停" if getattr(controller, "VOLUME_INVERT", False)
+           else "捏住缩小 · 拉开放大 · 指针暂停") if zoom_mode else
+          "捏住移动鼠标 · 松开停止"),
+         CYAN if volume_mode else (AMBER if brightness_mode else (MINT if zoom_mode else MINT))),
         ("two_finger", "食指 + 中指并拢", "朝上/下/左/右移动并保持", AMBER),
         ("five_pinch", "五指捏合（五指聚拢）", "捏住 = 左键按住 · 移动拖动", VIOLET),
     ]
@@ -1744,30 +2951,45 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
                fill=(255, 255, 255, 255) if active else (150, 172, 194, 235))
 
     sy0 = py0 + header_h + 3 * row_h + legend_title_h + 2 * legend_row_h + int(4 * s)
-    d.text((px0 + int(16 * s), sy0), "静态手势（内置）· 动态空闲时生效",
+    d.text((px0 + int(16 * s), sy0), "静态手势 · 动态空闲时生效",
            font=rs.font(rs.FONT_BOLD, 11.5 * s), fill=(150, 172, 194, 240))
     open_hold_s = controller.hold_duration_s("Open_Palm")
     fist_hold_s = controller.hold_duration_s("Closed_Fist")
+    vol_hold_s = controller.hold_duration_s("Pointing_Up")
+    brt_hold_s = controller.hold_duration_s("Middle_Up")
+    zoom_hold_s = controller.hold_duration_s("Six_Up")
     static_rows = [
-        ("Thumb_Up", "点赞 Thumb_Up", "按住放大 · Ctrl+滚轮↑", MINT),
-        ("Thumb_Down", "倒赞 Thumb_Down", "按住缩小 · Ctrl+滚轮↓", ORANGE),
+        ("Thumb_Up", "点赞 Thumb_Up", "左键双击", MINT),
         ("Victory", "剪刀手 Victory", "左键单击", VIOLET),
         ("ILoveYou", "我爱你 ILoveYou", "右键单击", ROSE),
         ("Open_Palm", "张开手掌 Open_Palm", f"按住 {open_hold_s:g} 秒 · 展示后台任务", SKY),
         ("Closed_Fist", "握拳 Closed_Fist", f"按住 {fist_hold_s:g} 秒 · 显示桌面", LIME),
+        ("Pointing_Up", "单指朝上 Pointing_Up", f"长按{vol_hold_s:g}秒 进/退音量", CYAN),
+        ("Middle_Up", "竖中指 Middle_Up", f"长按{brt_hold_s:g}秒 进/退亮度", AMBER),
+        ("Six_Up", "六手势 Six_Up", f"长按{zoom_hold_s:g}秒 进/退缩放", MINT),
+        ("Four_Fingers", "四指语音 Four", "按住 Win+H 语音输入", SKY),
     ]
     st_g = controller.static_gesture
     hold_g = controller._hold_gesture
     hold_prog = controller.hold_progress()
     for i, (key, name_cn, desc, color) in enumerate(static_rows):
         ry = sy0 + static_title_h + i * static_row_h
-        if key in ("Victory", "ILoveYou"):
+        if key in ("Victory", "ILoveYou", "Thumb_Up"):
             active = (st_g == key and controller.last_clicked_gesture == key
                       and (controller.clock - controller.last_click_time) <= 0.7)
+        elif key == "Pointing_Up":
+            active = (hold_g == key) or volume_mode
+        elif key == "Middle_Up":
+            active = (hold_g == key) or brightness_mode
+        elif key == "Six_Up":
+            active = (hold_g == key) or zoom_mode
+        elif key == "Four_Fingers":
+            active = (bool(getattr(controller, "voice_input_active", False))
+                      or getattr(controller, "_voice_hold_since", None) is not None)
         elif key in controller.STATIC_HOLD:
             active = (hold_g == key)
         else:
-            active = (st_g == key and controller._zoom_active == (1 if key == "Thumb_Up" else -1))
+            active = (st_g == key)
         if active:
             hl = tuple(int(round(8 + (color[j] - 8) * 0.24)) if j < 3 else 255 for j in range(4))
             d.rounded_rectangle([px0 + int(8 * s), ry + int(1 * s),
@@ -1775,30 +2997,45 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
                                 radius=int(7 * s), fill=hl,
                                 outline=(*color, 255), width=max(1, int(1.6 * s)))
         dot_col = color if active else tuple(int(v * 0.68) for v in color)
-        cy = ry + int(12 * s)
+        cy = ry + int(10 * s)
         dx0 = px0 + int(18 * s)
         rr = max(3, int(4.5 * s))
         d.ellipse([dx0 - rr, cy - rr, dx0 + rr, cy + rr], fill=(*dot_col, 255))
-        d.text((px0 + int(31 * s), ry + int(4 * s)), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 12.5 * s),
+        d.text((px0 + int(31 * s), ry + int(2 * s)), name_cn,
+               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 12 * s),
                fill=(255, 255, 255, 255) if active else (212, 226, 240, 245))
-        df = rs.font(rs.FONT_REG, 11 * s)
+        df = rs.font(rs.FONT_REG, 10.5 * s)
         dtw = d.textbbox((0, 0), desc, font=df)
-        d.text((px0 + panel_w - int(12 * s) - (dtw[2] - dtw[0]), ry + int(5 * s)), desc, font=df,
+        d.text((px0 + panel_w - int(12 * s) - (dtw[2] - dtw[0]), ry + int(3 * s)), desc, font=df,
                fill=(*color, 250) if active else (150, 172, 194, 235))
         if key in controller.STATIC_HOLD and hold_g == key:
             # 长按计时进度条：沿该行底部从左往右填充，满格即触发
             bx0 = px0 + int(10 * s)
             bx1 = px0 + panel_w - int(10 * s)
             prog = 1.0 if controller._hold_fired else hold_prog
-            d.rounded_rectangle([bx0, ry + static_row_h - int(6 * s), bx1, ry + static_row_h - int(3 * s)],
+            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s), bx1, ry + static_row_h - int(1 * s)],
                                 radius=max(1, int(1.5 * s)), fill=(40, 52, 68, 255))
-            d.rounded_rectangle([bx0, ry + static_row_h - int(6 * s),
+            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s),
                                  bx0 + max(int(3 * s), int((bx1 - bx0) * prog)),
-                                 ry + static_row_h - int(3 * s)],
+                                 ry + static_row_h - int(1 * s)],
+                                radius=max(1, int(1.5 * s)), fill=(*color, 255))
+        elif key == "Four_Fingers" and (getattr(controller, "voice_input_active", False)
+                                        or getattr(controller, "_voice_hold_since", None) is not None):
+            bx0 = px0 + int(10 * s)
+            bx1 = px0 + panel_w - int(10 * s)
+            if getattr(controller, "voice_input_active", False):
+                prog = 1.0
+            else:
+                hold_s = max(controller.FOUR_FINGERS_HOLD_S, 1e-6)
+                prog = max(0.0, min(1.0, (controller.clock - controller._voice_hold_since) / hold_s))
+            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s), bx1, ry + static_row_h - int(1 * s)],
+                                radius=max(1, int(1.5 * s)), fill=(40, 52, 68, 255))
+            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s),
+                                 bx0 + max(int(3 * s), int((bx1 - bx0) * prog)),
+                                 ry + static_row_h - int(1 * s)],
                                 radius=max(1, int(1.5 * s)), fill=(*color, 255))
 
-    hy = sy0 + static_title_h + 6 * static_row_h + int(2 * s)
+    hy = sy0 + static_title_h + 9 * static_row_h + int(2 * s)
     d.text((px0 + int(16 * s), hy), "滚轮 / 缩放发给指针所在窗口 · 别停在预览窗",
            font=rs.font(rs.FONT_REG, 11.5 * s), fill=(255, 190, 120, 245))
 
@@ -1806,10 +3043,60 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     gw, gh = int(400 * s), int(132 * s)
     gx, gy = int(18 * s), h - int(22 * s) - gh - int(14 * s)
     card_accent = accent
-    zoom_dir = controller._zoom_active
     click_recent = (controller.clock - controller.last_click_time) <= 0.7
+    volume_recent = (controller.clock - controller.last_volume_time) <= 0.7
+    brightness_recent = (controller.clock - controller.last_brightness_time) <= 0.7
+    zoom_recent = (controller.clock - getattr(controller, "last_zoom_time", -99.0)) <= 0.7
     sub_size = 16 * s
-    if pose == "pinch":
+    if volume_mode:
+        card_accent = CYAN
+        vol_inv = bool(getattr(controller, "VOLUME_INVERT", False))
+        if volume_recent and controller.last_volume_direction:
+            if controller.last_volume_direction == "up":
+                big, sub = "音量 +", ("捏住 · 音量持续增大" if vol_inv else "拉开 · 音量持续增大")
+            else:
+                big, sub = "音量 -", ("拉开 · 音量持续减小" if vol_inv else "捏住 · 音量持续减小")
+        elif controller._volume_armed:
+            big, sub = "音量模式", ("捏住加音量 / 拉开减音量" if vol_inv else "捏住减音量 / 拉开加音量")
+        else:
+            big, sub = "音量模式", "先捏住食指+拇指 · 单指朝上退出"
+    elif brightness_mode:
+        card_accent = AMBER
+        brt_inv = bool(getattr(controller, "VOLUME_INVERT", False))
+        if brightness_recent and controller.last_brightness_direction:
+            if controller.last_brightness_direction == "up":
+                big, sub = "亮度 +", ("捏住 · 亮度持续增大" if brt_inv else "拉开 · 亮度持续增大")
+            else:
+                big, sub = "亮度 -", ("拉开 · 亮度持续减小" if brt_inv else "捏住 · 亮度持续减小")
+        elif controller._volume_armed:
+            big, sub = "亮度模式", ("捏住加亮度 / 拉开减亮度" if brt_inv else "捏住减亮度 / 拉开加亮度")
+        else:
+            big, sub = "亮度模式", "先捏住食指+拇指 · 竖中指退出"
+    elif zoom_mode:
+        card_accent = MINT
+        zoom_inv = bool(getattr(controller, "VOLUME_INVERT", False))
+        last_zd = getattr(controller, "last_zoom_direction", None)
+        if zoom_recent and last_zd:
+            if last_zd == "in":
+                big, sub = "放大", ("捏住 · 持续放大" if zoom_inv else "拉开 · 持续放大")
+                card_accent = MINT
+            else:
+                big, sub = "缩小", ("拉开 · 持续缩小" if zoom_inv else "捏住 · 持续缩小")
+                card_accent = ORANGE
+        elif controller._volume_armed:
+            big, sub = "缩放模式", ("捏住放大 / 拉开缩小" if zoom_inv else "捏住缩小 / 拉开放大")
+        else:
+            big, sub = "缩放模式", "先捏住食指+拇指 · 六手势退出"
+    elif getattr(controller, "voice_input_active", False):
+        card_accent = SKY
+        big, sub = "语音输入中", "四指手势 · Win+H 持续输入 · 松开停止"
+    elif (getattr(controller, "_voice_hold_since", None) is not None
+          and st_g == "Four_Fingers"):
+        card_accent = SKY
+        hold_s = max(controller.FOUR_FINGERS_HOLD_S, 1e-6)
+        held = max(0.0, min(hold_s, controller.clock - controller._voice_hold_since))
+        big, sub = "继续按住", f"Four_Fingers · 开启语音输入（{held:.2f}/{hold_s:g}s）"
+    elif pose == "pinch":
         big, sub = "捏合移动", "Pinch Move · 松开即停"
     elif pose == "two_finger":
         big, sub = "双指滚动", "Two-Finger Scroll · 移动并保持"
@@ -1820,12 +3107,6 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
         big, sub = ("五指捏合拖动", "左键按住中 · 移动拖动选取 · 松开结束") if controller._drag_active \
             else ("五指捏合", "Five-Finger Pinch · 左键按住中")
         card_accent = VIOLET
-    elif zoom_dir == 1:
-        big, sub = "放大", "Thumb_Up · 按住放大 · Ctrl+滚轮↑"
-        card_accent = MINT
-    elif zoom_dir == -1:
-        big, sub = "缩小", "Thumb_Down · 按住缩小 · Ctrl+滚轮↓"
-        card_accent = ORANGE
     elif controller._hold_gesture:
         # 静态手势长按设定时长计时中 / 已触发（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面）
         hs = controller.STATIC_HOLD[controller._hold_gesture]
@@ -1836,6 +3117,9 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
             hold_s = controller.hold_duration_s(controller._hold_gesture)
             held = max(0.0, min(hold_s, controller.clock - controller._hold_start))
             big, sub = "继续按住", f"{controller._hold_gesture} · {hs['cn']}（{held:.1f}/{hold_s:g}s）"
+    elif st_g == "Thumb_Up" and click_recent and controller.last_clicked_gesture == "Thumb_Up":
+        big, sub = "左键双击", "Thumb_Up · 点赞"
+        card_accent = MINT
     elif st_g == "Victory" and click_recent and controller.last_clicked_gesture == "Victory":
         big, sub = "左键单击", "Victory · 剪刀手"
         card_accent = VIOLET
@@ -1885,6 +3169,9 @@ PREVIEW_TITLE = "QuickFinger"
 CAPSULE_HOLD_INFO = {
     "Open_Palm": ("open_palm", "任务视图"),
     "Closed_Fist": ("closed_fist", "显示桌面"),
+    "Pointing_Up": ("pointing_up", "音量模式"),
+    "Middle_Up": ("middle_up", "亮度模式"),
+    "Six_Up": ("six_up", "缩放模式"),
 }
 CAPSULE_SWIPE_TEXT = {
     "up": "向上滚动",
@@ -1893,22 +3180,93 @@ CAPSULE_SWIPE_TEXT = {
     "right": "向右滚动",
 }
 CAPSULE_STATIC_INFO = {
-    "Thumb_Up": ("thumb_up", "放大"),
-    "Thumb_Down": ("thumb_down", "缩小"),
+    "Thumb_Up": ("thumb_up", "左键双击"),
     "Victory": ("victory", "左键单击"),
     "ILoveYou": ("iloveyou", "右键单击"),
     "Open_Palm": ("open_palm", "任务视图"),
     "Closed_Fist": ("closed_fist", "显示桌面"),
+    "Pointing_Up": ("pointing_up", "音量模式"),
+    "Middle_Up": ("middle_up", "亮度模式"),
+    "Six_Up": ("six_up", "缩放模式"),
+    "Four_Fingers": ("four_fingers", "语音输入"),
 }
 
 
 def capsule_display_state(controller):
     """根据控制器当前状态返回 (手势图标名, 操作名称, 长按进度或 None)。
 
-    优先级：动态手势（五指捏合拖动 > 捏合移动 > 双指滚动）> 长按计时（带光圈）
+    优先级：音量/亮度模式（含退出长按）> 动态手势（五指捏合拖动 > 捏合移动 > 双指滚动）> 长按计时（带光圈）
     > 静态手势（点击/缩放/张开手掌/握拳）> 待机。长按动作的进度与控制器触发
     快捷键使用该动作自己的保持时间（hold_duration_s），进度到 1 的瞬间正好触发。
     """
+    volume_mode = bool(getattr(controller, "volume_mode", False))
+    if volume_mode:
+        hold_g = getattr(controller, "_hold_gesture", None)
+        if hold_g == "Pointing_Up":
+            if getattr(controller, "_hold_fired", False):
+                return ("volume", "关闭音量模式", 1.0)
+            try:
+                progress = float(controller.hold_progress())
+            except Exception:
+                progress = 0.0
+            return ("volume", "退出音量模式", max(0.0, min(1.0, progress)))
+        recent = (controller.clock - getattr(controller, "last_volume_time", -99.0)) <= 0.7
+        if recent and getattr(controller, "last_volume_direction", None) == "up":
+            return ("volume_up", "音量 +", None)
+        if recent and getattr(controller, "last_volume_direction", None) == "down":
+            return ("volume_down", "音量 -", None)
+        if getattr(controller, "_volume_armed", False):
+            return ("volume", "音量模式 · 调节中", None)
+        return ("volume", "音量模式", None)
+
+    brightness_mode = bool(getattr(controller, "brightness_mode", False))
+    if brightness_mode:
+        hold_g = getattr(controller, "_hold_gesture", None)
+        if hold_g == "Middle_Up":
+            if getattr(controller, "_hold_fired", False):
+                return ("brightness", "关闭亮度模式", 1.0)
+            try:
+                progress = float(controller.hold_progress())
+            except Exception:
+                progress = 0.0
+            return ("brightness", "退出亮度模式", max(0.0, min(1.0, progress)))
+        recent = (controller.clock - getattr(controller, "last_brightness_time", -99.0)) <= 0.7
+        if recent and getattr(controller, "last_brightness_direction", None) == "up":
+            return ("brightness_up", "亮度 +", None)
+        if recent and getattr(controller, "last_brightness_direction", None) == "down":
+            return ("brightness_down", "亮度 -", None)
+        if getattr(controller, "_volume_armed", False) or getattr(controller, "_brightness_armed", False):
+            return ("brightness", "亮度模式 · 调节中", None)
+        return ("brightness", "亮度模式", None)
+
+    zoom_mode = bool(getattr(controller, "zoom_mode", False))
+    if zoom_mode:
+        hold_g = getattr(controller, "_hold_gesture", None)
+        if hold_g == "Six_Up":
+            if getattr(controller, "_hold_fired", False):
+                return ("zoom", "关闭缩放模式", 1.0)
+            try:
+                progress = float(controller.hold_progress())
+            except Exception:
+                progress = 0.0
+            return ("zoom", "退出缩放模式", max(0.0, min(1.0, progress)))
+        recent = (controller.clock - getattr(controller, "last_zoom_time", -99.0)) <= 0.7
+        if recent and getattr(controller, "last_zoom_direction", None) == "in":
+            return ("zoom_up", "放大 +", None)
+        if recent and getattr(controller, "last_zoom_direction", None) == "out":
+            return ("zoom_down", "缩小 -", None)
+        if getattr(controller, "_volume_armed", False) or getattr(controller, "_zoom_armed", False):
+            return ("zoom", "缩放模式 · 调节中", None)
+        return ("zoom", "缩放模式", None)
+
+    if getattr(controller, "voice_input_active", False):
+        return ("four_fingers", "语音输入中", None)
+    voice_since = getattr(controller, "_voice_hold_since", None)
+    if voice_since is not None and getattr(controller, "static_gesture", "None") == "Four_Fingers":
+        hold_s = max(float(getattr(controller, "FOUR_FINGERS_HOLD_S", 0.20)), 1e-6)
+        progress = max(0.0, min(1.0, (controller.clock - voice_since) / hold_s))
+        return ("four_fingers", "开启语音输入", progress)
+
     pose = getattr(controller, "stable_pose", "None")
     if pose == "five_pinch" or getattr(controller, "_drag_active", False):
         return ("five_pinch", "按住拖动" if getattr(controller, "_drag_active", False) else "五指捏合", None)
@@ -1930,11 +3288,6 @@ def capsule_display_state(controller):
                 progress = 0.0
         return (icon_key, text, max(0.0, min(1.0, progress)))
 
-    zoom = getattr(controller, "_zoom_active", None)
-    if zoom == 1:
-        return ("thumb_up", "放大", None)
-    if zoom == -1:
-        return ("thumb_down", "缩小", None)
     sg = getattr(controller, "static_gesture", "None")
     if sg in CAPSULE_STATIC_INFO:
         icon_key, text = CAPSULE_STATIC_INFO[sg]
@@ -2053,6 +3406,9 @@ def run(args):
     else:
         sw, sh = get_screen_size()
         backend = DryRunBackend(sw, sh)
+    # 真实接管运行时可从托盘右键“取消接管 / 恢复接管”；纯模拟（DryRunBackend）不支持切换
+    control_live = bool(args.control)
+    control_toggleable = callable(getattr(backend, "set_takeover", None))
 
     controller = DynamicMouseController(
         backend, backend.screen_w, backend.screen_h,
@@ -2061,14 +3417,16 @@ def run(args):
         swipe_repeat_s=eff_swipe_repeat,
     )
     controller.CLICK_COOLDOWN_S = float(settings.get("click_cooldown_s"))
-    controller.ZOOM_REPEAT_S = float(settings.get("zoom_repeat_s"))
     controller.OPEN_PALM_HOLD_S = float(settings.get("win_tab_hold_s"))
     controller.CLOSED_FIST_HOLD_S = float(settings.get("win_d_hold_s"))
     controller.FIVE_PINCH_ENABLED = bool(settings.get("five_pinch_enabled"))
-    controller.STATIC_ZOOM_GATE = bool(settings.get("zoom_gate_enabled"))
-    if getattr(args, "no_zoom_gate", False):
-        controller.STATIC_ZOOM_GATE = False
-        settings.set("zoom_gate_enabled", False)
+    controller.VOLUME_SPEED = float(settings.get("volume_speed"))
+    controller.VOLUME_TICK_INTERVAL = controller.VOLUME_TICK_INTERVAL_BASE / max(0.1, controller.VOLUME_SPEED)
+    controller.BRIGHTNESS_SPEED = float(settings.get("brightness_speed"))
+    controller.BRIGHTNESS_TICK_INTERVAL = controller.BRIGHTNESS_TICK_INTERVAL_BASE / max(0.1, controller.BRIGHTNESS_SPEED)
+    controller.ZOOM_SPEED = float(settings.get("zoom_speed"))
+    controller.ZOOM_TICK_INTERVAL = controller.ZOOM_TICK_INTERVAL_BASE / max(0.1, controller.ZOOM_SPEED)
+    controller.VOLUME_INVERT = bool(settings.get("volume_invert"))
     if getattr(args, "no_five_pinch", False):
         controller.FIVE_PINCH_ENABLED = False
         settings.set("five_pinch_enabled", False)
@@ -2126,7 +3484,7 @@ def run(args):
                                     or (is_camera and not getattr(args, "no_panel", False))))
 
     updater = UpdateManager() if show else None
-    panel = ControlPanel(controller, settings, tuner, control_enabled=args.control,
+    panel = ControlPanel(controller, settings, tuner, control_enabled=control_live,
                          updater=updater) if show else None
     panel_visible = bool(want_panel and panel is not None)
     preview_pinned = False
@@ -2146,7 +3504,8 @@ def run(args):
     tray = None
     tray_started = False
     if tray_enabled:
-        tray_state = TrayState(control_enabled=args.control)
+        tray_state = TrayState(control_enabled=control_live,
+                               control_toggleable=control_toggleable)
         tray_state.set_panel_visible(panel_visible)
         tray_state.set_preview_visible(preview_visible)
         if updater is not None:
@@ -2200,10 +3559,10 @@ def run(args):
     start = time.perf_counter()
     latest_info = None
 
-    print(f"DYNAMIC CONTROL | source={src} | control={'ON' if args.control else 'DRY-RUN'} | "
+    print(f"DYNAMIC CONTROL | source={src} | control={'ON' if control_live else 'DRY-RUN'} | "
           f"screen={backend.screen_w}x{backend.screen_h} | fps={out_fps:.1f} | "
           f"fallback={'OFF' if args.no_detect_fallback else 'ON'} | "
-          f"zoom_gate={'OFF' if not controller.STATIC_ZOOM_GATE else 'ON'} | "
+          f"six_zoom={'OFF' if not controller.SIX_UP_GATE_ENABLED else 'ON'} | "
           f"five_pinch={'OFF' if not controller.FIVE_PINCH_ENABLED else 'ON'} | "
           f"tray={'ON' if tray_started else 'OFF'} | "
           f"capsule={'ON' if settings.get('capsule_enabled') else 'OFF'} | save={save_path}")
@@ -2217,6 +3576,7 @@ def run(args):
     if not args.no_detect_fallback:
         fallback = FallbackHandDetector(model_path)
     last_hand_wall = -1e9
+    last_fallback_probe_wall = -1e9
     t_loop0 = time.perf_counter()
     try:
         while True:
@@ -2305,6 +3665,29 @@ def run(args):
                             preview_icon_applied = False
                         if tray_state is not None:
                             tray_state.set_preview_visible(preview_visible)
+                    elif action == "toggle_control":
+                        if not control_toggleable:
+                            continue
+                        want_control = not control_live
+                        try:
+                            controller.set_takeover(want_control, controller.clock)
+                        except Exception as exc:
+                            print("CONTROL-> 切换接管失败：", exc, flush=True)
+                            continue
+                        control_live = want_control
+                        if panel is not None:
+                            panel.control_enabled = control_live
+                            panel._force_render = True
+                        if tray_state is not None:
+                            tray_state.set_control_enabled(control_live)
+                        if capsule is not None and not control_live:
+                            try:
+                                capsule.hide()
+                            except Exception:
+                                pass
+                        print("CONTROL-> " + (
+                            "已取消接管（鼠标/键盘手势控制已暂停）" if not control_live
+                            else "已恢复接管（手势控制已开启）"), flush=True)
                     elif action == "update_primary":
                         if updater is not None:
                             updater.primary_action()
@@ -2362,9 +3745,21 @@ def run(args):
                     rts = int(rinfo.get("ts", ts))
                     if rinfo.get("landmarks"):
                         last_hand_wall = time.perf_counter()
-                    elif (fallback is not None and ri == len(ready) - 1
-                          and (time.perf_counter() - last_hand_wall) <= fallback.FALLBACK_KEEP_S):
-                        fb_info = fallback.detect(frame, rts)
+                    elif fallback is not None:
+                        fb_now = time.perf_counter()
+                        recent_hand = (fb_now - last_hand_wall) <= fallback.FALLBACK_KEEP_S
+                        fb_info = None
+                        if recent_hand:
+                            # 主通路漏检期间：本批每个无手结果都用回退连续补齐，避免静态手势去抖被打断
+                            fb_info = fallback.detect(
+                                frame, rts, accept_pinch=bool(controller.volume_mode or controller.brightness_mode or controller.zoom_mode))
+                        elif ri == len(ready) - 1:
+                            idle_due = (fb_now - last_fallback_probe_wall) >= fallback.IDLE_PROBE_INTERVAL_S
+                            if idle_due:
+                                last_fallback_probe_wall = fb_now
+                                fb_info = fallback.detect(
+                                    frame, rts, max_tries=len(fallback.ROTATIONS),
+                                    accept_pinch=bool(controller.volume_mode or controller.brightness_mode or controller.zoom_mode))
                         if fb_info is not None:
                             rinfo = fb_info
                             last_hand_wall = time.perf_counter()
@@ -2389,22 +3784,31 @@ def run(args):
                     if state.latencies:
                         last_latency = state.latencies[-1]
 
-                # 主通路没检出人手时的回退：只在最近（FALLBACK_KEEP_S 内）看到过手时才启用，
-                # 避免画面里长时间没手时每帧多跑推理拖慢帧率
+                # 主通路没检出人手时的回退：最近看到过手时连续回退；手背朝镜头导致主通路一直漏检时，
+                # 也按 IDLE_PROBE_INTERVAL_S 低频探测（四个旋转角度全试），命中后进入连续回退窗口。
+                fb_now = time.perf_counter()
                 if latest_info and latest_info.get("landmarks"):
-                    last_hand_wall = time.perf_counter()
-                elif fallback is not None and (time.perf_counter() - last_hand_wall) <= fallback.FALLBACK_KEEP_S:
-                    fb_info = fallback.detect(frame, ts)
-                    if fb_info is not None:
-                        latest_info = fb_info
-                        last_hand_wall = time.perf_counter()
+                    last_hand_wall = fb_now
+                elif fallback is not None:
+                    recent_hand = (fb_now - last_hand_wall) <= fallback.FALLBACK_KEEP_S
+                    idle_due = (fb_now - last_fallback_probe_wall) >= fallback.IDLE_PROBE_INTERVAL_S
+                    if recent_hand or idle_due:
+                        if not recent_hand:
+                            last_fallback_probe_wall = fb_now
+                        fb_info = fallback.detect(
+                            frame, ts,
+                            max_tries=None if recent_hand else len(fallback.ROTATIONS),
+                            accept_pinch=bool(controller.volume_mode or controller.brightness_mode or controller.zoom_mode))
+                        if fb_info is not None:
+                            latest_info = fb_info
+                            last_hand_wall = time.perf_counter()
 
                 controller.update(latest_info, ts)
                 fresh_info = True
 
             # ---- 悬浮胶囊（设置面板里开启，独立置顶透明窗口，不影响手势控制） ----
             if capsule is not None:
-                cap_on = bool(settings.get("capsule_enabled"))
+                cap_on = bool(settings.get("capsule_enabled")) and (control_live or not args.control)
                 if cap_on:
                     if not capsule.is_started():
                         try:
@@ -2436,14 +3840,17 @@ def run(args):
 
             if args.debug_metrics and fresh_info and latest_info and latest_info.get("landmarks"):
                 m = controller.metrics or {}
-                keys = ("r8", "r12", "r16", "r20", "d48", "sep", "sep_ratio", "ring_ratio")
+                keys = ("r4", "r8", "r12", "r16", "r20", "d48", "sep", "sep_ratio", "ring_ratio")
                 pos_txt = ""
                 if controller.swipe_pos is not None:
                     pos_txt = (f" pos={controller.swipe_pos[0]:.3f},{controller.swipe_pos[1]:.3f}"
                                f" dir={controller._swipe_direction}")
                 # 内置分类标签 + 置信度 + 点赞/倒赞几何指标 + 五指聚拢几何指标（排查/标定用）
                 g_txt = (f" g={latest_info.get('gesture')} sc={float(latest_info.get('score', 0.0)):.2f}"
-                         f" zoom={controller._zoom_active} drag={int(controller._drag_active)}")
+                         f" zmode={int(bool(getattr(controller, 'zoom_mode', False)))}"
+                         f" drag={int(controller._drag_active)}")
+                if latest_info.get("fallback_kind"):
+                    g_txt += f" fb={latest_info.get('fallback_kind')}@{latest_info.get('fallback_rot')}"
                 tm = controller.thumb_metrics
                 if tm:
                     g_txt += " " + " ".join(f"th_{k}={float(v):.3f}" for k, v in tm.items())
@@ -2451,6 +3858,8 @@ def run(args):
                 if gm:
                     g_txt += " " + " ".join(f"ga_{k}={float(v):.3f}" for k, v in gm.items())
                 print(f"DBG t={int(round(controller.clock * 1000))} stable={controller.stable_pose} raw={controller.raw_pose} "
+                      f"mid={int(bool(getattr(controller, '_middle_up_active', False)))} "
+                      f"six={int(bool(getattr(controller, '_six_up_active', False)))} "
                       + " ".join(f"{k}={float(m.get(k, 0.0)):.3f}" for k in keys) + pos_txt + g_txt,
                       flush=True)
 
@@ -2458,12 +3867,12 @@ def run(args):
             if preview_visible:
                 # 实时预览可见时才绘制预览帧；预览未打开时完全不调用 annotate_dynamic
                 frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
-                                             fps_ema, last_latency, args.control)
+                                             fps_ema, last_latency, control_live)
                 preview_render_frames += 1
             elif raw_path:
                 # 仅当用户显式要求保存标注视频时才渲染输出帧（与预览窗口无关）
                 frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
-                                             fps_ema, last_latency, args.control)
+                                             fps_ema, last_latency, control_live)
 
             if raw_path:
                 if writer is None:
@@ -2561,6 +3970,11 @@ def run(args):
                 tray.stop()
             except Exception:
                 pass
+        try:
+            if getattr(controller, "voice_input_active", False):
+                controller._stop_voice_input(controller.clock, "exit")
+        except Exception:
+            pass
         backend.cleanup()
         cap.release()
         if writer is not None:
@@ -2683,9 +4097,7 @@ def build_arg_parser():
     p.add_argument("--debug-metrics", action="store_true",
                    help="终端打印每帧手部几何指标，便于实机调阈值")
     p.add_argument("--no-detect-fallback", action="store_true",
-                   help="关闭“主通路漏检回退”（低阈值+旋转帧重检双指并拢；默认开启）")
-    p.add_argument("--no-zoom-gate", action="store_true",
-                   help="关闭点赞/倒赞的几何校验（回到仅凭内置标签的旧行为；默认开启校验，手势停下即停）")
+                   help="关闭“主通路漏检回退”（低阈值+旋转帧重检双指/竖中指/六手势/模式内捏合；默认开启）")
     p.add_argument("--no-five-pinch", action="store_true",
                    help="关闭五指捏合（五指聚拢 = 左键按住拖动；默认开启）")
     return p

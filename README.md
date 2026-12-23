@@ -20,9 +20,12 @@ Settings and calibration data are stored per user in `%AppData%\QuickFinger`. Th
 | <img src="docs/gestures/pinch.jpg" width="120" alt="Thumb and index finger pinch"> | Thumb + index finger pinch | Pinch to move the cursor (relative movement); release to stop |
 | <img src="docs/gestures/two_fingers.jpg" width="120" alt="Two fingers together"> | Two fingers together | Hold up / down / left / right to scroll continuously in that direction |
 | <img src="docs/gestures/five_pinch.jpg" width="120" alt="Five-finger pinch"> | Five-finger pinch | Pinch = hold left button / drag-select; release = lift |
-| <img src="docs/gestures/thumb_up.jpg" width="120" alt="Thumbs up"> | Thumb_Up | Hold to zoom in (Ctrl + scroll up) |
-| <img src="docs/gestures/thumb_down.jpg" width="120" alt="Thumbs down"> | Thumb_Down | Hold to zoom out (Ctrl + scroll down) |
+| <img src="docs/gestures/thumb_up.jpg" width="120" alt="Thumbs up"> | Thumb_Up | Hold for about 0.2 s to double-click (left button); works with palm or back of hand, release before triggering again |
 | <img src="docs/gestures/victory.jpg" width="120" alt="Victory sign"> | Victory | Left click |
 | <img src="docs/gestures/iloveyou.jpg" width="120" alt="I love you gesture"> | ILoveYou | Right click |
 | <img src="docs/gestures/open_palm.jpg" width="120" alt="Open palm"> | Open_Palm | Hold for the configured duration (default 3 s) = Win+Tab (Task View); adjustable separately in the control panel |
 | <img src="docs/gestures/closed_fist.jpg" width="120" alt="Closed fist"> | Closed_Fist | Hold for the configured duration (default 3 s) = Win+D (Show / restore desktop); adjustable separately in the control panel |
+| <img src="docs/gestures/pointing_up.jpg" width="120" alt="Index finger up"> | Pointing_Up | Hold for about 1 s to enter / exit Volume mode; pinch thumb + index finger = volume down, spread them apart = volume up |
+| <img src="docs/gestures/middle_up.jpg" width="120" alt="Middle finger up"> | Middle_Up (custom geometry) | Hold for about 1 s to enter / exit Brightness mode; pinch thumb + index finger = brightness down, spread them apart = brightness up |
+| <img src="docs/gestures/six_up.jpg" width="120" alt="Six gesture with thumb and pinky extended"> | Six_Up (thumb + pinky extended, custom geometry) | Hold for about 1 s to enter / exit Zoom mode; pinch thumb + index finger = zoom out, spread them apart = zoom in |
+| <img src="docs/gestures/four_fingers.jpg" width="120" alt="Four fingers extended with thumb tucked into the palm"> | Four_Fingers (four fingers extended, thumb tucked into palm, custom geometry) | Hold for about 0.2 s to start Windows voice typing (Win+H); keep holding the gesture to keep dictating, release for about 0.3 s to stop automatically |

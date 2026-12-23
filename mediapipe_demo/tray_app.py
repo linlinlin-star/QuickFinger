@@ -50,6 +50,7 @@ ID_TOGGLE_PANEL = 1001
 ID_TOGGLE_PREVIEW = 1002
 ID_QUIT = 1003
 ID_UPDATE = 1004
+ID_TOGGLE_CONTROL = 1005
 
 SM_CXSMICON = 49
 SM_CYSMICON = 50
@@ -59,9 +60,12 @@ IDI_APPLICATION = 32512
 class TrayState:
     """主循环与托盘线程共享的窗口可见状态。"""
 
-    def __init__(self, control_enabled: bool = False):
+    def __init__(self, control_enabled: bool = False, control_toggleable: bool = True):
         self._lock = threading.Lock()
         self.control_enabled = bool(control_enabled)
+        # 只有真正接管系统（WinMouseBackend）时才显示“取消接管 / 恢复接管”菜单项；
+        # 纯模拟运行（--control 未开启）时该菜单项不出现。
+        self.control_toggleable = bool(control_toggleable)
         self.panel_visible = False
         self.preview_visible = False
         self.update_label = "检查更新"
@@ -70,6 +74,18 @@ class TrayState:
     def snapshot(self):
         with self._lock:
             return self.control_enabled, self.panel_visible, self.preview_visible
+
+    def set_control_enabled(self, enabled: bool):
+        with self._lock:
+            self.control_enabled = bool(enabled)
+
+    def can_toggle_control(self) -> bool:
+        with self._lock:
+            return self.control_toggleable
+
+    def set_control_toggleable(self, toggleable: bool):
+        with self._lock:
+            self.control_toggleable = bool(toggleable)
 
     def set_panel_visible(self, visible: bool):
         with self._lock:
@@ -139,7 +155,8 @@ class TrayApp:
     """Windows 系统托盘图标与右键菜单。
 
     菜单：
-      - QuickFinger · 接管中 / 模拟模式（状态行，不可点击）
+      - QuickFinger · 接管中 / 已取消接管 / 模拟模式（状态行，不可点击）
+      - 取消接管 / 恢复接管（仅真实接管模式下显示）
       - 打开/收起设置面板
       - 打开/收起实时预览
       - 检查更新 / 发现新版本·下载 / 安装并重启（由更新状态动态变化）
@@ -200,7 +217,7 @@ class TrayApp:
         return bool(self._icon_added and self._thread is not None and self._thread.is_alive())
 
     def poll_actions(self) -> list[str]:
-        """主循环每帧调用：取出托盘菜单触发的动作（toggle_panel / toggle_preview / update_primary / quit）。"""
+        """主循环每帧调用：取出托盘菜单触发的动作（toggle_panel / toggle_preview / toggle_control / update_primary / quit）。"""
         actions = []
         while True:
             try:
@@ -385,6 +402,8 @@ class TrayApp:
             self._actions.put("toggle_preview")
         elif cmd == ID_UPDATE:
             self._actions.put("update_primary")
+        elif cmd == ID_TOGGLE_CONTROL:
+            self._actions.put("toggle_control")
         elif cmd == ID_QUIT:
             self._actions.put("quit")
 
@@ -403,8 +422,17 @@ class TrayApp:
             return
         try:
             control_on, panel_vis, preview_vis = self.state.snapshot()
-            status = "QuickFinger · 接管中" if control_on else "QuickFinger · 模拟模式"
+            toggleable = self.state.can_toggle_control()
+            if control_on:
+                status = "QuickFinger · 接管中"
+            elif toggleable:
+                status = "QuickFinger · 已取消接管"
+            else:
+                status = "QuickFinger · 模拟模式"
             u.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status)
+            if toggleable:
+                control_label = "取消接管" if control_on else "恢复接管"
+                u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_CONTROL, control_label)
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             panel_label = "收起设置面板" if panel_vis else "打开设置面板"
             preview_label = "收起实时预览" if preview_vis else "打开实时预览"

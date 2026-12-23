@@ -35,9 +35,12 @@ ISCC.exe /DAppVersion=0.0.3 ..\installer\QuickFinger.iss
 | <img src="docs/gestures/pinch.jpg" width="120" alt="拇指与食指捏合"> | 拇指 + 食指捏合（pinch） | 捏住移动鼠标指针（相对移动），松开停止 |
 | <img src="docs/gestures/two_fingers.jpg" width="120" alt="双指并拢"> | 双指并拢（two_fingers） | 朝上 / 下 / 左 / 右移动并保持 → 对应方向连续滚动 |
 | <img src="docs/gestures/five_pinch.jpg" width="120" alt="五指捏合"> | 五指捏合 | 捏住 = 左键按住 / 拖动选取，松开 = 抬起 |
-| <img src="docs/gestures/thumb_up.jpg" width="120" alt="点赞"> | 点赞 Thumb_Up | 按住连续放大（Ctrl + 滚轮↑） |
-| <img src="docs/gestures/thumb_down.jpg" width="120" alt="倒赞"> | 倒赞 Thumb_Down | 按住连续缩小（Ctrl + 滚轮↓） |
+| <img src="docs/gestures/thumb_up.jpg" width="120" alt="点赞"> | 点赞 Thumb_Up | 保持约 0.2 秒触发一次左键双击（手心/手背均可识别，松开后再重新触发） |
 | <img src="docs/gestures/victory.jpg" width="120" alt="剪刀手"> | 剪刀手 Victory | 左键单击 |
 | <img src="docs/gestures/iloveyou.jpg" width="120" alt="我爱你手势"> | 我爱你 ILoveYou | 右键单击 |
 | <img src="docs/gestures/open_palm.jpg" width="120" alt="张开手掌"> | 张开手掌 Open_Palm | 长按设定时长（默认 3 秒，可在控制面板单独调整）= Win+Tab（任务视图） |
 | <img src="docs/gestures/closed_fist.jpg" width="120" alt="握拳"> | 握拳 Closed_Fist | 长按设定时长（默认 3 秒，可在控制面板单独调整）= Win+D（显示 / 恢复桌面） |
+| <img src="docs/gestures/pointing_up.jpg" width="120" alt="食指向上"> | 食指向上 Pointing_Up | 长按约 1 秒进入 / 退出音量模式；模式内拇指 + 食指捏合 = 音量 −，拉开 = 音量 + |
+| <img src="docs/gestures/middle_up.jpg" width="120" alt="竖起中指"> | 竖起中指 Middle_Up（自研几何） | 长按约 1 秒进入 / 退出亮度模式；模式内拇指 + 食指捏合 = 亮度 −，拉开 = 亮度 + |
+| <img src="docs/gestures/six_up.jpg" width="120" alt="六手势（拇指和小指伸出）"> | 六手势 Six_Up（拇指 + 小指伸出，自研几何） | 长按约 1 秒进入 / 退出缩放模式；模式内拇指 + 食指捏合 = 缩小，拉开 = 放大 |
+| <img src="docs/gestures/four_fingers.jpg" width="120" alt="四指伸直、大拇指贴合掌心"> | 四指伸直 + 大拇指贴合掌心 Four_Fingers（自研几何） | 保持约 0.2 秒打开 Windows 语音输入（Win+H）；持续保持手势则一直输入，松开约 0.3 秒后自动停止 |
