@@ -11,19 +11,9 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: windows-latest
-            asset: quickefiger-windows.exe
-          - runner: macos-latest
-            asset: quickefiger-macos
-          - runner: ubuntu-latest
-            asset: quickefiger-linux
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-latest
     env:
-      ASSET_NAME: ${{ matrix.asset }}
+      ASSET_NAME: quickefiger-windows.exe
     steps:
       - uses: actions/checkout@v5
 
@@ -47,8 +37,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: release/${{ matrix.asset }}
+          name: quickefiger-windows.exe
+          path: release/${{ env.ASSET_NAME }}
           if-no-files-found: error
 
   release:
