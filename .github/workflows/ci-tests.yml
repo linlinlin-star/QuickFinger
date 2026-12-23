@@ -33,6 +33,7 @@ jobs:
             "gesture_media/user_clip/victory_sensitivity/test_victory_sensitivity.py",
             "gesture_media/user_clip/personal_adapt/test_personal_adapt.py",
             "gesture_media/user_clip/capsule/test_capsule.py",
+            "gesture_media/user_clip/control_panel/test_control_panel.py",
             "gesture_media/user_clip/update/test_update.py"
           )
           $failed = @()
