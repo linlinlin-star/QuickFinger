@@ -61,6 +61,8 @@ from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
 import run_stream as rs
+from control_panel import ControlPanel, PANEL_TITLE, PANEL_W, UserSettings
+from personal_adapt import VictoryPersonalTuner
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(ROOT, "assets")
@@ -591,6 +593,9 @@ class DynamicMouseController:
         self.swipe_steps = max(1, int(swipe_steps))
         self.swipe_repeat_s = max(0.05, float(swipe_repeat_s))
         self.aspect = 16.0 / 9.0
+        # 个人化自适应：V 几何阈值（可由 VictoryPersonalTuner 动态调整）
+        self.victory_thresholds = self.base_victory_thresholds()
+        self.adaptive_tuner = None
 
         # 去抖后的稳定状态："None" / "pinch" / "two_finger"
         self._last_raw = "None"
@@ -1033,6 +1038,30 @@ class DynamicMouseController:
                   gesture="Thumb_Up" if direction > 0 else "Thumb_Down",
                   x=int(round(self.x)), y=int(round(self.y)))
 
+    def base_victory_thresholds(self) -> dict:
+        """默认 Victory 几何阈值（也作为个人化自适应边界/回退基准）。"""
+        return {
+            "r8_min": float(self.VICTORY_R8_MIN),
+            "r12_min": float(self.VICTORY_R12_MIN),
+            "ring_max": float(self.VICTORY_RING_MAX),
+            "d48_min": float(self.VICTORY_D48_MIN),
+            "sep_min": float(self.VICTORY_SEP_MIN),
+            "ratio_min": float(self.VICTORY_RATIO_MIN),
+            "ratio_max": float(self.VICTORY_RATIO_MAX),
+        }
+
+    def set_victory_thresholds(self, thresholds: dict | None = None):
+        """应用个人化阈值；传 None/空 时恢复默认阈值。"""
+        out = self.base_victory_thresholds()
+        if thresholds:
+            for k in out:
+                if k in thresholds:
+                    try:
+                        out[k] = float(thresholds[k])
+                    except (TypeError, ValueError):
+                        pass
+        self.victory_thresholds = out
+
     def _victory_geometry(self, metrics) -> bool:
         """剪刀手（Victory）关键点几何校验：食指+中指伸直并张开，无名指/小指蜷起，拇指不贴食指。
 
@@ -1043,21 +1072,23 @@ class DynamicMouseController:
           sep_ratio 食指尖-中指尖间距 / 食指根-中指根间距，两指张开 ≥1.40（双指并拢 ≈0.7）
         实机 44 分钟日志（40369 帧）：Victory 标签帧 734/773 通过，其余静态手势标签 6909 帧仅 12 帧通过；
         标签 None 但通过者 2017 帧（多为在做 V、分类器没给 Victory 的帧）。
+        阈值默认取类常量；启用个人化自适应后由 victory_thresholds 覆盖。
         """
         if not metrics:
             return False
+        thr = self.victory_thresholds
         r8 = float(metrics.get("r8", 0.0))
         r12 = float(metrics.get("r12", 0.0))
-        if r8 < self.VICTORY_R8_MIN or r12 < self.VICTORY_R12_MIN:
+        if r8 < thr["r8_min"] or r12 < thr["r12_min"]:
             return False
-        if float(metrics.get("ring_ratio", 9.0)) > self.VICTORY_RING_MAX:
+        if float(metrics.get("ring_ratio", 9.0)) > thr["ring_max"]:
             return False
-        if float(metrics.get("d48", 0.0)) < self.VICTORY_D48_MIN:
+        if float(metrics.get("d48", 0.0)) < thr["d48_min"]:
             return False
-        if float(metrics.get("sep_ratio", 0.0)) < self.VICTORY_SEP_MIN:
+        if float(metrics.get("sep_ratio", 0.0)) < thr["sep_min"]:
             return False
         ratio = r8 / max(r12, 1e-6)
-        return self.VICTORY_RATIO_MIN <= ratio <= self.VICTORY_RATIO_MAX
+        return thr["ratio_min"] <= ratio <= thr["ratio_max"]
 
     def _fire_static_click(self, click_btn: str, gesture: str, clock):
         """静态手势单击：Victory=左键，ILoveYou=右键。"""
@@ -1172,6 +1203,15 @@ class DynamicMouseController:
         # 剪刀手几何校验：标签 None 时用 V 几何补位；内置标签 Victory 且 V 几何通过时可用于
         # 双指占位（allowed=False）下的点击豁免（见 VICTORY_TRUST_LABEL）。
         vic_geo = bool(self.VICTORY_GATE_ENABLED and self._victory_geometry(self.metrics))
+        if self.adaptive_tuner is not None:
+            try:
+                changed = self.adaptive_tuner.observe_frame(
+                    self.metrics, g, allowed=allowed, has_hand=bool(lms),
+                    now=clock, confirmed=(g == "Victory" and vic_geo))
+                if changed:
+                    self.set_victory_thresholds(self.adaptive_tuner.controller_thresholds())
+            except Exception:
+                pass
         v_geo = bool(vic_geo and g == "None")
         eff = "Victory" if v_geo else g
         if eff == self._static_last_raw:
@@ -1369,6 +1409,10 @@ class DynamicMouseController:
             "swipe_repeat_s": self.swipe_repeat_s,
             "sendinput_ok": getattr(self.backend, "last_sendinput_ok", None),
             "gain": self.gain,
+            "smooth": self.smooth,
+            "deadzone": self.deadzone,
+            "victory_thresholds": dict(self.victory_thresholds),
+            "personal_tuning": self.adaptive_tuner.summary() if self.adaptive_tuner is not None else None,
             "action_log_size": len(self.action_log),
         }
 
@@ -1797,8 +1841,16 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
 PREVIEW_TITLE = "MediaPipe Dynamic Gesture Control (LIVE_STREAM)"
 
 
-def _pin_preview_topmost():
-    """让预览窗保持置顶，避免滚动时激活目标窗口后把预览窗盖住。"""
+def _enable_dpi_awareness():
+    """让 OpenCV 窗口在缩放屏幕上按物理像素显示，避免文字发虚/窗口被系统拉伸。"""
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _pin_window_topmost(title: str):
+    """让指定标题的 OpenCV 窗口保持置顶。"""
     try:
         u = ctypes.windll.user32
         u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -1806,11 +1858,16 @@ def _pin_preview_topmost():
         u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
         u.SetWindowPos.restype = wintypes.BOOL
-        hwnd = u.FindWindowW(None, PREVIEW_TITLE)
+        hwnd = u.FindWindowW(None, title)
         if hwnd:
             u.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
     except Exception:
         pass
+
+
+def _pin_preview_topmost():
+    """让预览窗保持置顶，避免滚动时激活目标窗口后把预览窗盖住。"""
+    _pin_window_topmost(PREVIEW_TITLE)
 
 
 def run(args):
@@ -1831,6 +1888,24 @@ def run(args):
     if not cap.isOpened():
         raise RuntimeError(f"无法打开输入源：{src}")
 
+    # 加载持久化用户设置（控制面板滑块/开关），优先级：显式 CLI > 设置文件 > 默认值
+    settings_path = getattr(args, "settings", None) or os.path.join(OUTPUTS, "user_settings.json")
+    if not os.path.isabs(settings_path):
+        settings_path = os.path.join(ROOT, settings_path)
+    settings = UserSettings(settings_path)
+
+    def _eff(arg_val, key):
+        if arg_val is not None:
+            settings.set(key, arg_val)
+        return settings.get(key)
+
+    eff_gain = _eff(getattr(args, "gain", None), "gain")
+    eff_deadzone = _eff(getattr(args, "deadzone", None), "deadzone")
+    eff_smooth = _eff(getattr(args, "smooth", None), "smooth")
+    eff_swipe_min = _eff(getattr(args, "swipe_min", None), "swipe_min_dist")
+    eff_swipe_steps = _eff(getattr(args, "swipe_steps", None), "swipe_steps")
+    eff_swipe_repeat = _eff(getattr(args, "swipe_repeat", None), "swipe_repeat_s")
+
     if args.control:
         backend = WinMouseBackend(debug=args.debug_metrics)
     else:
@@ -1839,14 +1914,31 @@ def run(args):
 
     controller = DynamicMouseController(
         backend, backend.screen_w, backend.screen_h,
-        gain=args.gain, deadzone=args.deadzone, smooth=args.smooth,
-        swipe_min_dist=args.swipe_min, swipe_steps=args.swipe_steps,
-        swipe_repeat_s=args.swipe_repeat,
+        gain=eff_gain, deadzone=eff_deadzone, smooth=eff_smooth,
+        swipe_min_dist=eff_swipe_min, swipe_steps=eff_swipe_steps,
+        swipe_repeat_s=eff_swipe_repeat,
     )
+    controller.CLICK_COOLDOWN_S = float(settings.get("click_cooldown_s"))
+    controller.ZOOM_REPEAT_S = float(settings.get("zoom_repeat_s"))
+    controller.STATIC_HOLD_S = float(settings.get("hold_seconds"))
+    controller.FIVE_PINCH_ENABLED = bool(settings.get("five_pinch_enabled"))
+    controller.STATIC_ZOOM_GATE = bool(settings.get("zoom_gate_enabled"))
     if getattr(args, "no_zoom_gate", False):
         controller.STATIC_ZOOM_GATE = False
+        settings.set("zoom_gate_enabled", False)
     if getattr(args, "no_five_pinch", False):
         controller.FIVE_PINCH_ENABLED = False
+        settings.set("five_pinch_enabled", False)
+
+    # 个人化自适应（Victory 几何阈值学习/校准），持久化到 outputs/personal_tuning.json
+    tuning_path = getattr(args, "personal_tuning", None) or os.path.join(OUTPUTS, "personal_tuning.json")
+    if not os.path.isabs(tuning_path):
+        tuning_path = os.path.join(ROOT, tuning_path)
+    tuner = VictoryPersonalTuner(tuning_path, defaults=controller.base_victory_thresholds())
+    if getattr(args, "no_adaptive", False):
+        tuner.set_enabled(False, save=False)
+    controller.adaptive_tuner = tuner
+    controller.set_victory_thresholds(tuner.controller_thresholds())
 
     model_path = args.model if os.path.isabs(args.model) else os.path.join(ROOT, args.model)
     state = rs.StreamState()
@@ -1870,6 +1962,21 @@ def run(args):
     writer = None
     out_size = None
     show = not args.no_show
+    if show:
+        _enable_dpi_awareness()
+    # 控制面板：显式 --panel 强制显示；摄像头模式默认显示（--no-panel 关闭）；离线视频默认不显示
+    want_panel = bool(show and (getattr(args, "panel", False)
+                                or (is_camera and not getattr(args, "no_panel", False))))
+    panel = ControlPanel(controller, settings, tuner, control_enabled=args.control) if want_panel else None
+    panel_visible = False
+    panel_pinned = False
+    if panel is not None:
+        try:
+            panel.open_window()
+            panel_visible = True
+        except Exception as exc:
+            print("PANEL  -> 控制面板打开失败：", exc)
+            panel = None
     frame_idx = 0
     last_ts = -1
     last_latency = 0.0
@@ -2015,12 +2122,48 @@ def run(args):
                 writer.write(frame_out)
 
             if show:
-                cv2.imshow("MediaPipe Dynamic Gesture Control (LIVE_STREAM)", frame_out)
+                cv2.imshow(PREVIEW_TITLE, frame_out)
+                if panel is not None and panel_visible:
+                    cv2.imshow(PANEL_TITLE, panel.render())
                 if frame_idx == 0:
                     _pin_preview_topmost()
+                    if panel is not None and panel_visible:
+                        sw, sh = get_screen_size()
+                        px, py = 36, 70
+                        pw = int(out_size[0]) if out_size else args.max_width
+                        panel_x = px + pw + 28
+                        if panel_x + PANEL_W > sw - 12:
+                            panel_x = max(12, sw - PANEL_W - 16)
+                        try:
+                            cv2.moveWindow(PREVIEW_TITLE, px, py)
+                            cv2.moveWindow(PANEL_TITLE, panel_x, py)
+                        except Exception:
+                            pass
+                        _pin_window_topmost(PANEL_TITLE)
+                        panel_pinned = True
+                elif panel is not None and panel_visible and not panel_pinned:
+                    _pin_window_topmost(PANEL_TITLE)
+                    panel_pinned = True
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
+                if key in (ord("c"), ord("C")) and panel is not None:
+                    panel_visible = not panel_visible
+                    if panel_visible:
+                        try:
+                            panel.open_window()
+                            panel.render(force=True)
+                            panel_pinned = False
+                        except Exception as exc:
+                            print("PANEL  -> 显示失败：", exc)
+                            panel = None
+                            panel_visible = False
+                    else:
+                        try:
+                            cv2.destroyWindow(PANEL_TITLE)
+                        except Exception:
+                            pass
+                        panel_pinned = False
 
             frame_idx += 1
             if is_camera and args.duration and (time.perf_counter() - start) >= args.duration:
@@ -2031,6 +2174,10 @@ def run(args):
                 if delay > 0:
                     time.sleep(delay)
     finally:
+        try:
+            tuner.save_if_dirty()
+        except Exception:
+            pass
         backend.cleanup()
         cap.release()
         if writer is not None:
@@ -2071,6 +2218,9 @@ def run(args):
             "max": round(max(lat), 2) if lat else None,
         },
         "controller": controller.summary(),
+        "personal_tuning": tuner.summary(),
+        "panel_settings": settings.as_dict(),
+        "panel": {"shown": bool(panel is not None), "visible": bool(panel_visible)},
         "action_log": controller.action_log,
         "detect_fallback": ({"enabled": True, **fallback.summary()} if fallback is not None
                             else {"enabled": False}),
@@ -2098,13 +2248,23 @@ def main():
     p.add_argument("--duration", type=float, default=0.0, help="摄像头模式下运行秒数，0 表示不限")
     p.add_argument("--control", action="store_true",
                    help="真正接管 Windows 鼠标/滚轮/缩放/左键（不传则只做模拟预览，不注入系统事件）")
-    p.add_argument("--gain", type=float, default=1.25, help="捏合移动鼠标的相对增益（默认 1.25）")
-    p.add_argument("--deadzone", type=float, default=0.0003, help="捏合移动防抖死区（默认 0.0003）")
-    p.add_argument("--smooth", type=float, default=0.55, help="捏合移动平滑系数（0~1，默认 0.55）")
-    p.add_argument("--swipe-min", type=float, default=0.10, help="滑动识别最小位移（单位画面高度，默认 0.10）")
-    p.add_argument("--swipe-steps", type=int, default=3, help="每次触发滚动的滚轮格数（默认 3）")
-    p.add_argument("--swipe-repeat", type=float, default=0.18,
-                   help="保持方向时连续滚动的间隔秒数（默认 0.18）")
+    p.add_argument("--gain", type=float, default=None, help="捏合移动鼠标的相对增益（默认读取设置文件，初始 1.25）")
+    p.add_argument("--deadzone", type=float, default=None, help="捏合移动防抖死区（默认读取设置文件，初始 0.0003）")
+    p.add_argument("--smooth", type=float, default=None, help="捏合移动平滑系数（0~1，默认读取设置文件，初始 0.55）")
+    p.add_argument("--swipe-min", type=float, default=None, help="滑动识别最小位移（单位画面高度，默认读取设置文件，初始 0.10）")
+    p.add_argument("--swipe-steps", type=int, default=None, help="每次触发滚动的滚轮格数（默认读取设置文件，初始 3）")
+    p.add_argument("--swipe-repeat", type=float, default=None,
+                   help="保持方向时连续滚动的间隔秒数（默认读取设置文件，初始 0.18）")
+    p.add_argument("--settings", default=None,
+                   help="控制面板参数持久化文件（默认 outputs/user_settings.json）")
+    p.add_argument("--personal-tuning", default=None,
+                   help="个人化自适应阈值文件（默认 outputs/personal_tuning.json）")
+    p.add_argument("--no-adaptive", action="store_true",
+                   help="关闭个人化自适应（不加载/不学习个人 Victory 几何阈值）")
+    p.add_argument("--panel", action="store_true",
+                   help="显示 QuickFinger 控制面板（摄像头模式默认显示；离线视频需显式指定）")
+    p.add_argument("--no-panel", action="store_true",
+                   help="不显示 QuickFinger 控制面板（摄像头模式默认显示）")
     p.add_argument("--save", default=None, help="保存标注后的视频路径")
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--no-show", action="store_true", help="不弹出预览窗口")
