@@ -5,6 +5,29 @@
 
 QuickFinger 是一个基于 MediaPipe Gesture Recognizer 与手部 21 关键点几何规则的实时手势操控工具，把摄像头识别到的手势映射为鼠标和键盘操作。
 
+## 安装说明（Windows）
+
+从 [GitHub Releases](https://github.com/linlinlin-star/QuickFinger/releases/latest) 下载：
+
+- **`QuickFinger-Setup-v*.exe`（推荐，安装向导）** — 中文安装向导，欢迎页与完成页使用 QuickFinger 项目图标风格的侧边图。安装时可在“选择目标位置”页面自定义安装目录（默认 `%LocalAppData%\Programs\QuickFinger`，无需管理员权限），并创建开始菜单快捷方式、可选的桌面快捷方式和卸载程序。安装完成后默认最小化到系统托盘并直接接入手势控制，可从托盘菜单打开控制面板。
+- **`quickefiger-windows.exe`（便携版）** — 单文件可执行程序，放到任意可写目录即可双击运行，无需安装。
+
+个人设置与校准数据保存在 `%AppData%\QuickFinger`。内置更新功能会从 GitHub Releases 获取最新版并替换安装目录里的 `QuickFinger.exe`，因此使用默认的用户目录（或其他可写目录）可自动更新；如果自定义到 `Program Files` 等受保护目录，更新时会提示手动下载安装包。卸载程序不会删除个人设置。
+
+## 构建与打包
+
+```powershell
+cd mediapipe_demo
+
+# 1. 生成单文件程序 mediapipe_demo\dist\quickefiger.exe
+.\.venv\Scripts\python.exe build_release.py
+
+# 2. 用 Inno Setup 编译安装向导（ISCC 需已安装，输出到 release\）
+ISCC.exe /DAppVersion=0.0.3 ..\installer\QuickFinger.iss
+```
+
+推送 `v*` 标签时，GitHub Actions 会自动构建并同时发布 `quickefiger-windows.exe` 与 `QuickFinger-Setup-v<版本>.exe`。
+
 ## 手势映射
 
 | 手势图 | 手势 | 动作 |

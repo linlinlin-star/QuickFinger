@@ -16,7 +16,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from version import APP_VERSION  # noqa: E402
 
-DATA = os.path.join("assets", "gesture_recognizer.task") + os.pathsep + "assets"
+# 运行时需要的资源：(源路径, 打包后的目标目录)
+# 只打包运行所需文件（模型、托盘/窗口图标、胶囊图标），不要把演示视频和图片塞进 exe。
+RUNTIME_DATA = [
+    (os.path.join("assets", "gesture_recognizer.task"), "assets"),
+    (os.path.join("assets", "tray_icon.ico"), "assets"),
+    (os.path.join("assets", "gesture_icons"), os.path.join("assets", "gesture_icons")),
+]
 
 
 def release_version() -> str:
@@ -40,7 +46,10 @@ def main():
         "--windowed",
         "--name", "quickefiger",
         "--icon", os.path.join("assets", "tray_icon.ico"),
-        "--add-data", DATA,
+    ]
+    for src, dest in RUNTIME_DATA:
+        args += ["--add-data", f"{src}{os.pathsep}{dest}"]
+    args += [
         "--add-data", version_file + os.pathsep + ".",
         "--collect-all", "mediapipe",
         "run_dynamic_control.py",

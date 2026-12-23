@@ -50,6 +50,7 @@ import json
 import math
 import os
 import statistics
+import sys
 import time
 from ctypes import wintypes
 
@@ -68,10 +69,25 @@ from tray_app import TrayApp, TrayState
 from updater import UpdateManager, get_current_version
 from window_icon import apply_window_icon, set_process_app_user_model_id
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+def _resource_root():
+    """内置资源目录：源码运行=脚本目录；PyInstaller 打包=解包目录（_MEIPASS）或 exe 所在目录。"""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _user_data_dir():
+    """用户数据目录：源码运行=脚本目录/outputs；打包版=%APPDATA%/QuickFinger。"""
+    if getattr(sys, "frozen", False) and os.name == "nt":
+        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "QuickFinger")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+
+
+ROOT = _resource_root()
 ASSETS = os.path.join(ROOT, "assets")
 APP_ICON_PATH = os.path.join(ASSETS, "tray_icon.ico")
-OUTPUTS = os.path.join(ROOT, "outputs")
+OUTPUTS = _user_data_dir()
 os.makedirs(OUTPUTS, exist_ok=True)
 
 CYAN = rs.CYAN
@@ -2623,14 +2639,18 @@ def run(args):
     os._exit(0)
 
 
-def main():
+def build_arg_parser():
     p = argparse.ArgumentParser(description="MediaPipe 手势操控鼠标（捏合移动 + 双指四向滑动 + 五指捏合拖动/左键 + 点赞/倒赞放大缩小 + 剪刀手左键单击 + 我爱你手势右键单击 + 张开手掌按住设定时长 Win+Tab + 握拳按住设定时长 Win+D）")
     p.add_argument("--source", default="0", help="摄像头编号（如 0）或视频文件路径")
     p.add_argument("--model", default=os.path.join("assets", "gesture_recognizer.task"))
     p.add_argument("--max-width", type=int, default=960, help="输入帧最大宽度（默认 960）")
     p.add_argument("--duration", type=float, default=0.0, help="摄像头模式下运行秒数，0 表示不限")
-    p.add_argument("--control", action="store_true",
-                   help="真正接管 Windows 鼠标/滚轮/缩放/左键（不传则只做模拟预览，不注入系统事件）")
+    # 打包版（exe 双击/安装向导启动）默认真正接管鼠标；源码运行保持安全的模拟预览，需显式 --control
+    p.set_defaults(control=bool(getattr(sys, "frozen", False)))
+    p.add_argument("--control", action="store_true", default=argparse.SUPPRESS,
+                   help="真正接管 Windows 鼠标/滚轮/缩放/左键（打包版默认开启；源码运行默认只做模拟预览）")
+    p.add_argument("--no-control", dest="control", action="store_false", default=argparse.SUPPRESS,
+                   help="强制模拟预览，不注入系统事件")
     p.add_argument("--gain", type=float, default=None, help="捏合移动鼠标的相对增益（默认读取设置文件，初始 1.25）")
     p.add_argument("--deadzone", type=float, default=None, help="捏合移动防抖死区（默认读取设置文件，初始 0.0003）")
     p.add_argument("--smooth", type=float, default=None, help="捏合移动平滑系数（0~1，默认读取设置文件，初始 0.55）")
@@ -2668,7 +2688,11 @@ def main():
                    help="关闭点赞/倒赞的几何校验（回到仅凭内置标签的旧行为；默认开启校验，手势停下即停）")
     p.add_argument("--no-five-pinch", action="store_true",
                    help="关闭五指捏合（五指聚拢 = 左键按住拖动；默认开启）")
-    args = p.parse_args()
+    return p
+
+
+def main():
+    args = build_arg_parser().parse_args()
     run(args)
 
 

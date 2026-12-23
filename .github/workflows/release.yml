@@ -36,10 +36,34 @@ jobs:
         run: |
           python -c "import os, shutil; src = os.path.join('mediapipe_demo', 'dist', 'quickefiger' + ('.exe' if os.name == 'nt' else '')); dst = os.path.join('release', os.environ['ASSET_NAME']); os.makedirs('release', exist_ok=True); shutil.copy2(src, dst)"
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $candidates = @(
+            'C:\Program Files\Inno Setup 7\ISCC.exe',
+            'C:\Program Files (x86)\Inno Setup 7\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $iscc = Get-ChildItem 'C:\Program Files', 'C:\Program Files (x86)' -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found' }
+          $ver = $env:QUICKFINGER_VERSION.TrimStart('v', 'V')
+          & $iscc "/DAppVersion=$ver" 'installer\QuickFinger.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
       - uses: actions/upload-artifact@v4
         with:
-          name: quickefiger-windows.exe
-          path: release/${{ env.ASSET_NAME }}
+          name: QuickFinger-Windows
+          path: |
+            release/quickefiger-windows.exe
+            release/QuickFinger-Setup-*.exe
           if-no-files-found: error
 
   release:
