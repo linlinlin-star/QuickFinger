@@ -140,6 +140,27 @@ ok = (hasattr(dmc.WinMouseBackend, "win_tab") and hasattr(dmc.WinMouseBackend, "
       and dmc.DynamicMouseController.STATIC_HOLD_S == 3.0)
 check("H9 WinMouseBackend win_tab/win_d + VK_LWIN/TAB/D 常量就位", ok, "ok" if ok else "missing")
 
+# H10: 两个长按动作各自独立的保持时间（Open_Palm=4s、Closed_Fist=1.5s）
+s7 = Seq()
+s7.ctrl.OPEN_PALM_HOLD_S = 4.0
+s7.ctrl.CLOSED_FIST_HOLD_S = 1.5
+s7.feed("None", 3)
+s7.feed("Open_Palm", s7.sec(3.3))
+p_tab = s7.ctrl.hold_progress()
+check("H10a Open_Palm 3.3s 未满 4s 不触发", s7.c("win_tab") == 0 and 0.75 <= p_tab <= 0.90,
+      f"win_tab={s7.c('win_tab')} progress={p_tab:.3f}")
+s7.feed("Open_Palm", s7.sec(0.9))
+check("H10b Open_Palm 满 4s 触发 Win+Tab", s7.c("win_tab") == 1, f"win_tab={s7.c('win_tab')}")
+s7.feed("None", 5)
+s7.feed("Closed_Fist", s7.sec(1.2))
+p_fist = s7.ctrl.hold_progress()
+check("H10c Closed_Fist 1.2s 未满 1.5s 不触发", s7.c("win_d") == 0 and p_fist > 0.65,
+      f"win_d={s7.c('win_d')} progress={p_fist:.3f}")
+s7.feed("Closed_Fist", s7.sec(0.5))
+check("H10d Closed_Fist 满 1.5s 触发 Win+D 且不影响 Win+Tab 计数",
+      s7.c("win_d") == 1 and s7.c("win_tab") == 1,
+      f"win_d={s7.c('win_d')} win_tab={s7.c('win_tab')}")
+
 print("\n===== 汇总 =====")
 print("FAILS:", fails if fails else "无（全部通过）")
 json.dump({"fails": fails}, open(os.path.join(HERE, "test_hold_hotkeys_result.json"), "w", encoding="utf-8"),

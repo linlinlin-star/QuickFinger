@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""控制面板全量交互测试：10 个滑块 / 4 个开关 / 校准与重置按钮 / 更新按钮 / 持久化 / 布局。
+"""控制面板全量交互测试：11 个滑块 / 4 个开关 / 校准与重置按钮 / 更新按钮 / 独立长按时长 / 持久化 / 布局。
 
 全部使用临时设置文件与 DryRunBackend，不会改动真实 outputs，也不会注入系统鼠标事件。
 """
@@ -66,7 +66,7 @@ def main():
     def disk(key):
         return cp.UserSettings(path).get(key)
 
-    print("== T1 全部 10 个滑块：点击、拖动、边界、即时生效与保存 ==")
+    print("== T1 全部 11 个滑块：点击、拖动、边界、即时生效与保存 ==")
     attr_map = {
         "gain": lambda c: c.gain,
         "smooth": lambda c: c.smooth,
@@ -76,7 +76,8 @@ def main():
         "swipe_min_dist": lambda c: c.swipe_min_dist,
         "click_cooldown_s": lambda c: c.CLICK_COOLDOWN_S,
         "zoom_repeat_s": lambda c: c.ZOOM_REPEAT_S,
-        "hold_seconds": lambda c: c.STATIC_HOLD_S,
+        "win_tab_hold_s": lambda c: c.hold_duration_s("Open_Palm"),
+        "win_d_hold_s": lambda c: c.hold_duration_s("Closed_Fist"),
     }
     for idx, spec in enumerate(cp.SLIDERS):
         key = spec["key"]
@@ -144,17 +145,58 @@ def main():
     check("T2d", "滚动步数滑块修改后实际滚动传入新格数",
           settings.get("swipe_steps") == 7 and ctrl.backend.scroll_log[-1]["ticks"] == 7,
           f"steps={settings.get('swipe_steps')} log={ctrl.backend.scroll_log[-1]}")
-    row = panel._slider_rows["hold_seconds"]
-    xh = x_for(cp.SLIDER_BY_KEY["hold_seconds"], 4.0)
+    row = panel._slider_rows["win_tab_hold_s"]
+    xh = x_for(cp.SLIDER_BY_KEY["win_tab_hold_s"], 4.0)
     panel.on_mouse(cv2.EVENT_LBUTTONDOWN, xh, row["track_y"], 1, None)
     panel.on_mouse(cv2.EVENT_LBUTTONUP, xh, row["track_y"], 0, None)
+    row = panel._slider_rows["win_d_hold_s"]
+    xf = x_for(cp.SLIDER_BY_KEY["win_d_hold_s"], 1.5)
+    panel.on_mouse(cv2.EVENT_LBUTTONDOWN, xf, row["track_y"], 1, None)
+    panel.on_mouse(cv2.EVENT_LBUTTONUP, xf, row["track_y"], 0, None)
     ctrl._hold_gesture = "Open_Palm"
     ctrl._hold_start = 0.0
     ctrl.clock = 1.0
-    hp = ctrl.hold_progress()
-    check("T2e", "长按触发时长修改后影响长按进度计算",
-          abs(ctrl.STATIC_HOLD_S - 4.0) < 1e-9 and abs(hp - 0.25) < 1e-9,
-          f"hold={ctrl.STATIC_HOLD_S}s progress@1s={hp:.3f}")
+    hp_tab = ctrl.hold_progress()
+    ctrl._hold_gesture = "Closed_Fist"
+    ctrl._hold_start = 0.0
+    ctrl.clock = 0.75
+    hp_fist = ctrl.hold_progress()
+    check("T2e", "两个长按动作的保持时间分别生效（互不影响）",
+          abs(settings.get("win_tab_hold_s") - 4.0) < 1e-9
+          and abs(settings.get("win_d_hold_s") - 1.5) < 1e-9
+          and abs(ctrl.hold_duration_s("Open_Palm") - 4.0) < 1e-9
+          and abs(ctrl.hold_duration_s("Closed_Fist") - 1.5) < 1e-9
+          and abs(hp_tab - 0.25) < 1e-9 and abs(hp_fist - 0.5) < 1e-9,
+          f"Open_Palm={ctrl.hold_duration_s('Open_Palm')}s@{hp_tab:.2f} "
+          f"Closed_Fist={ctrl.hold_duration_s('Closed_Fist')}s@{hp_fist:.2f}")
+    # 实际状态机：Open_Palm 按住 3.2s 未触发 / 4.2s 触发；Closed_Fist 按住 1.0s 未触发 / 1.6s 触发
+    seq_backend = dmc.DryRunBackend(1920, 1080)
+    seq_ctrl = dmc.DynamicMouseController(seq_backend, 1920, 1080)
+    seq_ctrl.set_frame_size(960, 540)
+    seq_ctrl.OPEN_PALM_HOLD_S = 4.0
+    seq_ctrl.CLOSED_FIST_HOLD_S = 1.5
+
+    def feed_seq(ctrl_obj, gesture, seconds):
+        for _ in range(int(round(seconds * 30.0))):
+            ctrl_obj.update({"gesture": gesture, "score": 0.9, "landmarks": None},
+                            int(round(feed_seq.t * 1000)))
+            feed_seq.t += 1.0 / 30.0
+
+    feed_seq.t = 0.0
+    feed_seq(seq_ctrl, "None", 0.2)
+    feed_seq(seq_ctrl, "Open_Palm", 3.2)
+    ok_tab_wait = int(seq_backend.counts.get("win_tab", 0)) == 0
+    feed_seq(seq_ctrl, "Open_Palm", 1.0)
+    ok_tab_fire = int(seq_backend.counts.get("win_tab", 0)) == 1
+    feed_seq(seq_ctrl, "None", 0.2)
+    feed_seq(seq_ctrl, "Closed_Fist", 1.0)
+    ok_fist_wait = int(seq_backend.counts.get("win_d", 0)) == 0
+    feed_seq(seq_ctrl, "Closed_Fist", 0.6)
+    ok_fist_fire = int(seq_backend.counts.get("win_d", 0)) == 1
+    check("T2f", "状态机按各自保持时间触发（4s 展示任务 / 1.5s 显示桌面）",
+          ok_tab_wait and ok_tab_fire and ok_fist_wait and ok_fist_fire,
+          f"tab={seq_backend.counts.get('win_tab', 0)} fist={seq_backend.counts.get('win_d', 0)}")
+    ctrl._hold_gesture = None
 
     print("== T3 四个开关：点击切换、控制器生效、中止进行中动作、持久化 ==")
     for key in ("five_pinch_enabled", "zoom_gate_enabled"):
@@ -295,11 +337,25 @@ def main():
                and abs(ctrl2.swipe_min_dist - settings.get("swipe_min_dist")) < 1e-9
                and abs(ctrl2.CLICK_COOLDOWN_S - settings.get("click_cooldown_s")) < 1e-9
                and abs(ctrl2.ZOOM_REPEAT_S - settings.get("zoom_repeat_s")) < 1e-9
-               and abs(ctrl2.STATIC_HOLD_S - settings.get("hold_seconds")) < 1e-9
+               and abs(ctrl2.OPEN_PALM_HOLD_S - settings.get("win_tab_hold_s")) < 1e-9
+               and abs(ctrl2.CLOSED_FIST_HOLD_S - settings.get("win_d_hold_s")) < 1e-9
                and ctrl2.FIVE_PINCH_ENABLED == settings.get("five_pinch_enabled")
                and ctrl2.STATIC_ZOOM_GATE == settings.get("zoom_gate_enabled"))
     check("T5b", "重建面板后所有设置从磁盘恢复并应用到控制器",
           keys_match and applied, f"gain={ctrl2.gain}")
+
+    # 旧版单一 hold_seconds 配置自动迁移到两个动作
+    legacy_path = os.path.join(tmp, "legacy.json")
+    import json
+    with open(legacy_path, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "settings": {"hold_seconds": 2.25, "gain": 1.7}},
+                  f, ensure_ascii=False, indent=2)
+    legacy = cp.UserSettings(legacy_path)
+    check("T5c", "旧版 hold_seconds 自动迁移为两个动作各自保持时间",
+          abs(legacy.get("win_tab_hold_s") - 2.25) < 1e-9
+          and abs(legacy.get("win_d_hold_s") - 2.25) < 1e-9
+          and abs(legacy.get("gain") - 1.7) < 1e-9,
+          f"tab={legacy.get('win_tab_hold_s')} fist={legacy.get('win_d_hold_s')}")
 
     print("== T6 布局完整性与命中区域不重叠 ==")
     all_ok = True

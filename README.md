@@ -15,5 +15,5 @@ QuickFinger is a real-time gesture control tool powered by MediaPipe Gesture Rec
 | <img src="docs/gestures/thumb_down.jpg" width="120" alt="Thumbs down"> | Thumb_Down | Hold to zoom out (Ctrl + scroll down) |
 | <img src="docs/gestures/victory.jpg" width="120" alt="Victory sign"> | Victory | Left click |
 | <img src="docs/gestures/iloveyou.jpg" width="120" alt="I love you gesture"> | ILoveYou | Right click |
-| <img src="docs/gestures/open_palm.jpg" width="120" alt="Open palm"> | Open_Palm | Hold for 3 seconds = Win+Tab (Task View) |
-| <img src="docs/gestures/closed_fist.jpg" width="120" alt="Closed fist"> | Closed_Fist | Hold for 3 seconds = Win+D (Show / restore desktop) |
+| <img src="docs/gestures/open_palm.jpg" width="120" alt="Open palm"> | Open_Palm | Hold for the configured duration (default 3 s) = Win+Tab (Task View); adjustable separately in the control panel |
+| <img src="docs/gestures/closed_fist.jpg" width="120" alt="Closed fist"> | Closed_Fist | Hold for the configured duration (default 3 s) = Win+D (Show / restore desktop); adjustable separately in the control panel |

@@ -207,7 +207,7 @@ def main():
               and st(fake_ctrl(static_gesture="ILoveYou")) == ("iloveyou", "右键单击", None))
         check("T4k", "静态长按未计时不带光圈",
               st(fake_ctrl(static_gesture="Open_Palm")) == ("open_palm", "任务视图", None))
-        # 用真实控制器验证光圈进度与 STATIC_HOLD_S 同步
+        # 用真实控制器验证光圈进度随各动作自己的保持时间同步
         backend = dmc.DryRunBackend(1920, 1080)
         ctrl_h = dmc.DynamicMouseController(backend, 1920, 1080)
         ctrl_h._hold_gesture = "Open_Palm"
@@ -217,8 +217,21 @@ def main():
         st_half = st(ctrl_h)
         ctrl_h._hold_fired = True
         st_full = st(ctrl_h)
-        check("T4l", "光圈进度与真实控制器 hold_progress 一致",
-              abs(st_half[2] - 0.5) < 1e-6 and st_full[2] == 1.0, f"{st_half} / {st_full}")
+        ctrl_h._hold_fired = False
+        ctrl_h.OPEN_PALM_HOLD_S = 4.0
+        ctrl_h._hold_start = 10.0
+        ctrl_h.clock = 11.0
+        st_quarter_tab = st(ctrl_h)
+        ctrl_h.CLOSED_FIST_HOLD_S = 2.0
+        ctrl_h._hold_gesture = "Closed_Fist"
+        ctrl_h._hold_start = 10.0
+        ctrl_h.clock = 10.5
+        st_quarter_fist = st(ctrl_h)
+        check("T4l", "光圈进度与真实控制器 hold_progress 一致，且按动作独立时长计算",
+              abs(st_half[2] - 0.5) < 1e-6 and st_full[2] == 1.0
+              and abs(st_quarter_tab[2] - 0.25) < 1e-6
+              and abs(st_quarter_fist[2] - 0.25) < 1e-6,
+              f"{st_half} / {st_full} / {st_quarter_tab} / {st_quarter_fist}")
 
         if os.name == "nt" and os.environ.get("GESTURE_TEST_CAPSULE_WINDOW") == "1":
             print("== T5 Windows 分层窗口生命周期 ==")

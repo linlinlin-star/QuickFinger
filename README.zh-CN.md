@@ -16,5 +16,5 @@ QuickFinger 是一个基于 MediaPipe Gesture Recognizer 与手部 21 关键点�
 | <img src="docs/gestures/thumb_down.jpg" width="120" alt="倒赞"> | 倒赞 Thumb_Down | 按住连续缩小（Ctrl + 滚轮↓） |
 | <img src="docs/gestures/victory.jpg" width="120" alt="剪刀手"> | 剪刀手 Victory | 左键单击 |
 | <img src="docs/gestures/iloveyou.jpg" width="120" alt="我爱你手势"> | 我爱你 ILoveYou | 右键单击 |
-| <img src="docs/gestures/open_palm.jpg" width="120" alt="张开手掌"> | 张开手掌 Open_Palm | 长按 3 秒 = Win+Tab（任务视图） |
-| <img src="docs/gestures/closed_fist.jpg" width="120" alt="握拳"> | 握拳 Closed_Fist | 长按 3 秒 = Win+D（显示 / 恢复桌面） |
+| <img src="docs/gestures/open_palm.jpg" width="120" alt="张开手掌"> | 张开手掌 Open_Palm | 长按设定时长（默认 3 秒，可在控制面板单独调整）= Win+Tab（任务视图） |
+| <img src="docs/gestures/closed_fist.jpg" width="120" alt="握拳"> | 握拳 Closed_Fist | 长按设定时长（默认 3 秒，可在控制面板单独调整）= Win+D（显示 / 恢复桌面） |

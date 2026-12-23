@@ -10,7 +10,7 @@
   - `user_clip/zoom_stop/`：**点赞/倒赞缩放停不下来修复**（每帧“内置标签 + 关键点几何”双校验，进入 2 帧 / 退出 3 帧；仿真停手后残留触发 18→0），详见 [user_clip/zoom_stop/README.md](user_clip/zoom_stop/README.md)
   - `user_clip/five_pinch/`：**五指捏合 = 左键按住 / 拖动选取**（五指聚拢几何判定 `t_spread/d4max/reach/t2m`，各向同性坐标；562 负样本 0 误触、12 项仿真全过），详见 [user_clip/five_pinch/README.md](user_clip/five_pinch/README.md)
   - `user_clip/iloveyou_right_click/`：**我爱你手势 ILoveYou = 鼠标右键单击**（`STATIC_CLICK` 加 ILoveYou→right，后端新增 `right_click()`；7 项仿真全过），详见 [user_clip/iloveyou_right_click/README.md](user_clip/iloveyou_right_click/README.md)
-  - `user_clip/hold_hotkeys/`：**静态长按 3 秒 = 系统快捷键**（Open_Palm 按住 3s → Win+Tab 展示后台任务；Closed_Fist 按住 3s → Win+D 显示桌面；18 项状态机仿真 + 实机 `keybd_event` 截图验证），详见 [user_clip/hold_hotkeys/README.md](user_clip/hold_hotkeys/README.md)
+  - `user_clip/hold_hotkeys/`：**静态长按默认 3 秒 = 系统快捷键**（Open_Palm 按住 → Win+Tab 展示后台任务；Closed_Fist 按住 → Win+D 显示桌面；两个动作时长可在控制面板分别调整；状态机仿真 + 实机 `keybd_event` 截图验证），详见 [user_clip/hold_hotkeys/README.md](user_clip/hold_hotkeys/README.md)
   - `user_clip/victory_sensitivity/`：**剪刀手（Victory）= 左键单击灵敏度修复（方案 A）**（标签 None + V 几何补位、双指占位豁免 `VICTORY_TRUST_LABEL`、点击待发锁存；13 项仿真全过，44 分钟实机日志回放左键 55→80、Victory 保持段覆盖 45/82→60/82，双指滚动零回归），详见 [user_clip/victory_sensitivity/README.md](user_clip/victory_sensitivity/README.md)
 
 ## 一、手势与实验映射

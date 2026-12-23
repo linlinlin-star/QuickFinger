@@ -15,8 +15,8 @@
    - 倒赞 Thumb_Down  按住连续缩小（Ctrl + 滚轮↓，节奏同上）
    - 剪刀手 Victory   左键单击（同一保持期内不连点，冷却 0.35s）
    - 我爱你 ILoveYou   右键单击（同样不连点，与剪刀手共用 0.35s 冷却）
-   - 张开手掌 Open_Palm  按住 3 秒 = Win+Tab（任务视图：展示后台所有窗口 / 任务）
-   - 握拳 Closed_Fist   按住 3 秒 = Win+D（显示桌面；再按一次恢复），长按期间 HUD 该行有进度条，满格触发一次
+   - 张开手掌 Open_Palm  按住设定时长（默认 3 秒）= Win+Tab（任务视图：展示后台所有窗口 / 任务）
+   - 握拳 Closed_Fist   按住设定时长（默认 3 秒）= Win+D（显示桌面；再按一次恢复），两个动作时长可分别调整，长按期间 HUD 该行有进度条，满格触发一次
    - 放大/缩小每帧额外做关键点几何校验（拇指伸直 + 四指蜷起 + 拇指尖与食指分开 + 朝向一致），
      连续 3 帧不成立立即退出：手势停下/放松后内置分类若还残留旧标签或闪烁，也不会继续缩放。
 
@@ -479,14 +479,19 @@ class DynamicMouseController:
     # 点赞按住放大 / 倒赞按住缩小（Ctrl + 滚轮），剪刀手左键单击，我爱你手势（ILoveYou）右键单击
     STATIC_ZOOM = {"Thumb_Up": +1, "Thumb_Down": -1}
     STATIC_CLICK = {"Victory": "left", "ILoveYou": "right"}
-    # ---- 静态手势长按 STATIC_HOLD_S 秒 → 系统快捷键（只在动态空闲时计时，松开/换手势即取消） ----
-    #   张开手掌 Open_Palm  按住 3 秒 = Win+Tab（任务视图：展示后台所有窗口/任务）
-    #   握拳 Closed_Fist   按住 3 秒 = Win+D（显示桌面；再按一次恢复窗口）
+    # ---- 静态手势长按设定时长 → 系统快捷键（只在动态空闲时计时，松开/换手势即取消） ----
+    #   张开手掌 Open_Palm  按住 OPEN_PALM_HOLD_S 秒（默认 3 秒）= Win+Tab（任务视图）
+    #   握拳 Closed_Fist   按住 CLOSED_FIST_HOLD_S 秒（默认 3 秒）= Win+D（显示桌面；再按一次恢复窗口）
+    #   两个动作的保持时间独立可调；None 表示回退到 STATIC_HOLD_S
     #   一次按住只触发一次（触发后继续按不会重复），必须松开/换手势后重新计时
     STATIC_HOLD_S = 3.0
+    OPEN_PALM_HOLD_S = None
+    CLOSED_FIST_HOLD_S = None
     STATIC_HOLD = {
-        "Open_Palm": {"action": "win_tab", "hotkey": "Win+Tab", "cn": "展示后台任务", "color": SKY},
-        "Closed_Fist": {"action": "win_d", "hotkey": "Win+D", "cn": "显示桌面", "color": LIME},
+        "Open_Palm": {"action": "win_tab", "hotkey": "Win+Tab", "cn": "展示后台任务",
+                      "color": SKY, "hold_attr": "OPEN_PALM_HOLD_S"},
+        "Closed_Fist": {"action": "win_d", "hotkey": "Win+D", "cn": "显示桌面",
+                        "color": LIME, "hold_attr": "CLOSED_FIST_HOLD_S"},
     }
     STATIC_GESTURES_ENABLED = True   # test_field 自带静态手势面板，其子类会关闭这一份
     ZOOM_FIRST_DELAY_S = 0.30        # 按住放大/缩小：进入瞬间先触发 1 次，再等 0.30s 进入连续节奏
@@ -1185,15 +1190,27 @@ class DynamicMouseController:
                   x=int(round(self.x)), y=int(round(self.y)))
         self._toast("松开 · 结束拖动", GRAY, clock)
 
+    def hold_duration_s(self, gesture=None) -> float:
+        """指定长按动作的触发保持时间（秒）；未单独设置时回退到 STATIC_HOLD_S。"""
+        g = gesture if gesture is not None else self._hold_gesture
+        spec = self.STATIC_HOLD.get(g)
+        attr = spec.get("hold_attr") if spec else None
+        if attr:
+            value = getattr(self, attr, None)
+            if value is not None:
+                return max(1e-6, float(value))
+        return max(1e-6, float(self.STATIC_HOLD_S))
+
     def hold_progress(self) -> float:
-        """当前静态长按计时进度 0..1（未在计时返回 0）。"""
+        """当前静态长按计时进度 0..1（未在计时返回 0；按当前动作自己的保持时间计算）。"""
         if not self._hold_gesture:
             return 0.0
-        return max(0.0, min(1.0, (self.clock - self._hold_start) / max(1e-6, self.STATIC_HOLD_S)))
+        duration = self.hold_duration_s(self._hold_gesture)
+        return max(0.0, min(1.0, (self.clock - self._hold_start) / duration))
 
     def _update_static(self, info, clock, allowed: bool):
         """内置静态手势：标签 2 帧去抖（None 3 帧）；点赞/倒赞按住连续放大缩小，剪刀手左键单击，我爱你手势右键单击；
-        张开手掌（Open_Palm）按住 STATIC_HOLD_S 秒 = Win+Tab 展示后台任务，握拳（Closed_Fist）按住 3 秒 = Win+D 显示桌面。
+        张开手掌（Open_Palm）按住 OPEN_PALM_HOLD_S 秒 = Win+Tab 展示后台任务，握拳（Closed_Fist）按住 CLOSED_FIST_HOLD_S 秒 = Win+D 显示桌面（时长可分别配置）。
 
         放大/缩小不直接跟着 static_gesture 标签走，而是「标签 + 几何」逐帧判定：
           - 每帧要求标签是 Thumb_Up/Thumb_Down 且 _thumb_geometry 通过（动态手势占用时不算）；
@@ -1257,16 +1274,16 @@ class DynamicMouseController:
             self._click_done_gesture = None
             self._click_absent_since = None
 
-        # ---- 静态手势长按 3 秒 → 系统快捷键（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面） ----
+        # ---- 静态手势长按 → 系统快捷键（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面） ----
         # 计时基于去抖后的 static_gesture 连续保持时长：标签一变 / 动态手势占用（allowed=False）/ 松开即清零重新计；
-        # 一次按住只触发一次（_hold_fired），触发后继续按住不重复，必须松开或换手势后重新按住 3 秒
+        # 两个动作各用独立的保持时间；一次按住只触发一次（_hold_fired），触发后继续按住不重复，必须松开或换手势后重新计时
         hold_spec = self.STATIC_HOLD.get(self.static_gesture) if allowed else None
         if hold_spec is not None:
             if self._hold_gesture != self.static_gesture:
                 self._hold_gesture = self.static_gesture
                 self._hold_start = clock
                 self._hold_fired = False
-            elif (not self._hold_fired) and (clock - self._hold_start) >= self.STATIC_HOLD_S:
+            elif (not self._hold_fired) and (clock - self._hold_start) >= self.hold_duration_s(self.static_gesture):
                 self._hold_fired = True
                 self.last_hold_fire_time = clock
                 self.last_hold_fire_gesture = self.static_gesture
@@ -1713,13 +1730,15 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     sy0 = py0 + header_h + 3 * row_h + legend_title_h + 2 * legend_row_h + int(4 * s)
     d.text((px0 + int(16 * s), sy0), "静态手势（内置）· 动态空闲时生效",
            font=rs.font(rs.FONT_BOLD, 11.5 * s), fill=(150, 172, 194, 240))
+    open_hold_s = controller.hold_duration_s("Open_Palm")
+    fist_hold_s = controller.hold_duration_s("Closed_Fist")
     static_rows = [
         ("Thumb_Up", "点赞 Thumb_Up", "按住放大 · Ctrl+滚轮↑", MINT),
         ("Thumb_Down", "倒赞 Thumb_Down", "按住缩小 · Ctrl+滚轮↓", ORANGE),
         ("Victory", "剪刀手 Victory", "左键单击", VIOLET),
         ("ILoveYou", "我爱你 ILoveYou", "右键单击", ROSE),
-        ("Open_Palm", "张开手掌 Open_Palm", "按住 3 秒 · 展示后台任务", SKY),
-        ("Closed_Fist", "握拳 Closed_Fist", "按住 3 秒 · 显示桌面", LIME),
+        ("Open_Palm", "张开手掌 Open_Palm", f"按住 {open_hold_s:g} 秒 · 展示后台任务", SKY),
+        ("Closed_Fist", "握拳 Closed_Fist", f"按住 {fist_hold_s:g} 秒 · 显示桌面", LIME),
     ]
     st_g = controller.static_gesture
     hold_g = controller._hold_gesture
@@ -1792,14 +1811,15 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
         big, sub = "缩小", "Thumb_Down · 按住缩小 · Ctrl+滚轮↓"
         card_accent = ORANGE
     elif controller._hold_gesture:
-        # 静态手势长按 3 秒计时中 / 已触发（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面）
+        # 静态手势长按设定时长计时中 / 已触发（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面）
         hs = controller.STATIC_HOLD[controller._hold_gesture]
         card_accent = hs["color"]
         if controller._hold_fired:
             big, sub = hs["cn"], f"{controller._hold_gesture} · 已触发 {hs['hotkey']} · 松开后可再来"
         else:
-            held = max(0.0, min(controller.STATIC_HOLD_S, controller.clock - controller._hold_start))
-            big, sub = "继续按住", f"{controller._hold_gesture} · {hs['cn']}（{held:.1f}/{controller.STATIC_HOLD_S:.0f}s）"
+            hold_s = controller.hold_duration_s(controller._hold_gesture)
+            held = max(0.0, min(hold_s, controller.clock - controller._hold_start))
+            big, sub = "继续按住", f"{controller._hold_gesture} · {hs['cn']}（{held:.1f}/{hold_s:g}s）"
     elif st_g == "Victory" and click_recent and controller.last_clicked_gesture == "Victory":
         big, sub = "左键单击", "Victory · 剪刀手"
         card_accent = VIOLET
@@ -1871,7 +1891,7 @@ def capsule_display_state(controller):
 
     优先级：动态手势（五指捏合拖动 > 捏合移动 > 双指滚动）> 长按计时（带光圈）
     > 静态手势（点击/缩放/张开手掌/握拳）> 待机。长按动作的进度与控制器触发
-    快捷键使用同一个 STATIC_HOLD_S，进度到 1 的瞬间正好触发。
+    快捷键使用该动作自己的保持时间（hold_duration_s），进度到 1 的瞬间正好触发。
     """
     pose = getattr(controller, "stable_pose", "None")
     if pose == "five_pinch" or getattr(controller, "_drag_active", False):
@@ -2026,7 +2046,8 @@ def run(args):
     )
     controller.CLICK_COOLDOWN_S = float(settings.get("click_cooldown_s"))
     controller.ZOOM_REPEAT_S = float(settings.get("zoom_repeat_s"))
-    controller.STATIC_HOLD_S = float(settings.get("hold_seconds"))
+    controller.OPEN_PALM_HOLD_S = float(settings.get("win_tab_hold_s"))
+    controller.CLOSED_FIST_HOLD_S = float(settings.get("win_d_hold_s"))
     controller.FIVE_PINCH_ENABLED = bool(settings.get("five_pinch_enabled"))
     controller.STATIC_ZOOM_GATE = bool(settings.get("zoom_gate_enabled"))
     if getattr(args, "no_zoom_gate", False):
@@ -2603,7 +2624,7 @@ def run(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="MediaPipe 手势操控鼠标（捏合移动 + 双指四向滑动 + 五指捏合拖动/左键 + 点赞/倒赞放大缩小 + 剪刀手左键单击 + 我爱你手势右键单击 + 张开手掌按住3秒 Win+Tab + 握拳按住3秒 Win+D）")
+    p = argparse.ArgumentParser(description="MediaPipe 手势操控鼠标（捏合移动 + 双指四向滑动 + 五指捏合拖动/左键 + 点赞/倒赞放大缩小 + 剪刀手左键单击 + 我爱你手势右键单击 + 张开手掌按住设定时长 Win+Tab + 握拳按住设定时长 Win+D）")
     p.add_argument("--source", default="0", help="摄像头编号（如 0）或视频文件路径")
     p.add_argument("--model", default=os.path.join("assets", "gesture_recognizer.task"))
     p.add_argument("--max-width", type=int, default=960, help="输入帧最大宽度（默认 960）")
