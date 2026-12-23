@@ -62,6 +62,7 @@ from mediapipe.tasks.python import vision
 
 import run_stream as rs
 from control_panel import ControlPanel, PANEL_TITLE, PANEL_W, PANEL_H, UserSettings
+from float_capsule import FloatingCapsule
 from personal_adapt import VictoryPersonalTuner
 from tray_app import TrayApp, TrayState
 
@@ -1841,6 +1842,66 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
 
 PREVIEW_TITLE = "MediaPipe Dynamic Gesture Control (LIVE_STREAM)"
 
+# 悬浮胶囊：当前手势图标 / 操作名称 / 长按进度（None 表示不显示光圈）
+CAPSULE_HOLD_INFO = {
+    "Open_Palm": ("open_palm", "任务视图"),
+    "Closed_Fist": ("closed_fist", "显示桌面"),
+}
+CAPSULE_SWIPE_TEXT = {
+    "up": "向上滚动",
+    "down": "向下滚动",
+    "left": "向左滚动",
+    "right": "向右滚动",
+}
+CAPSULE_STATIC_INFO = {
+    "Thumb_Up": ("thumb_up", "放大"),
+    "Thumb_Down": ("thumb_down", "缩小"),
+    "Victory": ("victory", "左键单击"),
+    "ILoveYou": ("iloveyou", "右键单击"),
+    "Open_Palm": ("open_palm", "任务视图"),
+    "Closed_Fist": ("closed_fist", "显示桌面"),
+}
+
+
+def capsule_display_state(controller):
+    """根据控制器当前状态返回 (手势图标名, 操作名称, 长按进度或 None)。
+
+    优先级：动态手势（五指捏合拖动 > 捏合移动 > 双指滚动）> 长按计时（带光圈）
+    > 静态手势（点击/缩放/张开手掌/握拳）> 待机。长按动作的进度与控制器触发
+    快捷键使用同一个 STATIC_HOLD_S，进度到 1 的瞬间正好触发。
+    """
+    pose = getattr(controller, "stable_pose", "None")
+    if pose == "five_pinch" or getattr(controller, "_drag_active", False):
+        return ("five_pinch", "按住拖动" if getattr(controller, "_drag_active", False) else "五指捏合", None)
+    if pose == "pinch":
+        return ("pinch", "移动指针", None)
+    if pose == "two_finger":
+        direction = getattr(controller, "_swipe_direction", None)
+        return ("two_fingers", CAPSULE_SWIPE_TEXT.get(direction, "双指滚动"), None)
+
+    hold_g = getattr(controller, "_hold_gesture", None)
+    if hold_g in CAPSULE_HOLD_INFO:
+        icon_key, text = CAPSULE_HOLD_INFO[hold_g]
+        if getattr(controller, "_hold_fired", False):
+            progress = 1.0
+        else:
+            try:
+                progress = float(controller.hold_progress())
+            except Exception:
+                progress = 0.0
+        return (icon_key, text, max(0.0, min(1.0, progress)))
+
+    zoom = getattr(controller, "_zoom_active", None)
+    if zoom == 1:
+        return ("thumb_up", "放大", None)
+    if zoom == -1:
+        return ("thumb_down", "缩小", None)
+    sg = getattr(controller, "static_gesture", "None")
+    if sg in CAPSULE_STATIC_INFO:
+        icon_key, text = CAPSULE_STATIC_INFO[sg]
+        return (icon_key, text, None)
+    return ("ready", "等待手势", None)
+
 
 def _enable_dpi_awareness():
     """让 OpenCV 窗口在缩放屏幕上按物理像素显示，避免文字发虚/窗口被系统拉伸。"""
@@ -2063,6 +2124,12 @@ def run(args):
             panel_visible = False
             if tray_state is not None:
                 tray_state.set_panel_visible(False)
+    # 悬浮胶囊：默认关闭，在控制面板「悬浮胶囊」开关开启；延迟到开启时才创建窗口线程
+    capsule = None
+    if show and os.name == "nt":
+        capsule = FloatingCapsule(os.path.join(ASSETS, "gesture_icons"))
+    capsule_used = False
+
     frame_idx = 0
     last_ts = -1
     last_latency = 0.0
@@ -2076,7 +2143,8 @@ def run(args):
           f"fallback={'OFF' if args.no_detect_fallback else 'ON'} | "
           f"zoom_gate={'OFF' if not controller.STATIC_ZOOM_GATE else 'ON'} | "
           f"five_pinch={'OFF' if not controller.FIVE_PINCH_ENABLED else 'ON'} | "
-          f"tray={'ON' if tray_started else 'OFF'} | save={save_path}")
+          f"tray={'ON' if tray_started else 'OFF'} | "
+          f"capsule={'ON' if settings.get('capsule_enabled') else 'OFF'} | save={save_path}")
 
     t_loop0 = None
     t_loop1 = None
@@ -2220,6 +2288,38 @@ def run(args):
                 controller.update(latest_info, ts)
                 fresh_info = True
 
+            # ---- 悬浮胶囊（设置面板里开启，独立置顶透明窗口，不影响手势控制） ----
+            if capsule is not None:
+                cap_on = bool(settings.get("capsule_enabled"))
+                if cap_on:
+                    if not capsule.is_started():
+                        try:
+                            started = capsule.start((int(settings.get("capsule_x")),
+                                                     int(settings.get("capsule_y"))))
+                        except Exception as exc:
+                            started = False
+                            print("CAPSULE-> 悬浮胶囊启动异常：", exc)
+                        if not started:
+                            print("CAPSULE-> 悬浮胶囊启动失败，已自动关闭开关：", capsule.error or "")
+                            settings.set("capsule_enabled", False)
+                            settings.save()
+                            cap_on = False
+                        else:
+                            print("CAPSULE-> 悬浮胶囊已显示（设置面板里可开关 / 调大小 / 拖动）")
+                            capsule_used = True
+                    if cap_on:
+                        cap_icon, cap_text, cap_progress = capsule_display_state(controller)
+                        capsule.show(cap_icon, cap_text, cap_progress,
+                                     float(settings.get("capsule_size")))
+                else:
+                    capsule.hide()
+                # 用户拖动胶囊结束后保存位置，下次启动沿用
+                moved = capsule.consume_position()
+                if moved is not None:
+                    settings.set("capsule_x", int(moved[0]))
+                    settings.set("capsule_y", int(moved[1]))
+                    settings.save()
+
             if args.debug_metrics and fresh_info and latest_info and latest_info.get("landmarks"):
                 m = controller.metrics or {}
                 keys = ("r8", "r12", "r16", "r20", "d48", "sep", "sep_ratio", "ring_ratio")
@@ -2330,6 +2430,19 @@ def run(args):
             tuner.save_if_dirty()
         except Exception:
             pass
+        if capsule is not None:
+            try:
+                moved = capsule.consume_position()
+                if moved is not None:
+                    settings.set("capsule_x", int(moved[0]))
+                    settings.set("capsule_y", int(moved[1]))
+                    settings.save()
+            except Exception:
+                pass
+            try:
+                capsule.stop()
+            except Exception:
+                pass
         if tray is not None:
             try:
                 tray.stop()
@@ -2380,6 +2493,12 @@ def run(args):
         "panel": {"available": bool(panel is not None), "visible": bool(panel_visible)},
         "preview": {"visible": bool(preview_visible)},
         "tray": {"enabled": bool(tray_started)},
+        "capsule": {
+            "enabled": bool(settings.get("capsule_enabled")),
+            "size": round(float(settings.get("capsule_size")), 2),
+            "started": bool(capsule_used),
+            "position": [int(settings.get("capsule_x")), int(settings.get("capsule_y"))],
+        },
         "action_log": controller.action_log,
         "detect_fallback": ({"enabled": True, **fallback.summary()} if fallback is not None
                             else {"enabled": False}),

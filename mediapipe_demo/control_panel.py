@@ -17,7 +17,7 @@ import run_stream as rs
 # 因此窗口标题统一用 ASCII；界面内部文字仍为中文。
 PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 500
-PANEL_H = 940
+PANEL_H = 1054
 CARD_X = 12
 CARD_W = PANEL_W - 24
 SLIDER_X0 = 30
@@ -26,6 +26,8 @@ SECTION_Y = 94
 SECTION_H = 182
 SECTION_GAP = 8
 ROW_H = 46
+CAPSULE_CARD_H = 110
+CAPSULE_COMPACT_THRESHOLD = 0.80   # 与 float_capsule.COMPACT_THRESHOLD 保持一致
 
 # 统一单色暗黑主题（RGB）：黑/白/灰，不使用彩色强调色
 BG_TOP = (8, 8, 9)
@@ -53,6 +55,10 @@ DEFAULT_SETTINGS = {
     "hold_seconds": 3.0,
     "five_pinch_enabled": True,
     "zoom_gate_enabled": True,
+    "capsule_enabled": False,
+    "capsule_size": 1.00,
+    "capsule_x": -1,
+    "capsule_y": -1,
 }
 
 SETTING_LIMITS = {
@@ -65,9 +71,11 @@ SETTING_LIMITS = {
     "click_cooldown_s": (0.15, 1.20),
     "zoom_repeat_s": (0.08, 0.40),
     "hold_seconds": (1.0, 5.0),
+    "capsule_size": (0.65, 1.40),
 }
 INT_KEYS = {"swipe_steps"}
-BOOL_KEYS = {"five_pinch_enabled", "zoom_gate_enabled"}
+BOOL_KEYS = {"five_pinch_enabled", "zoom_gate_enabled", "capsule_enabled"}
+POS_KEYS = {"capsule_x", "capsule_y"}   # 悬浮胶囊上次拖动位置（-1 表示自动放在右上角）
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -83,6 +91,11 @@ class UserSettings:
         self.load()
 
     def _coerce(self, key: str, value):
+        if key in POS_KEYS:
+            try:
+                return int(round(float(value)))
+            except (TypeError, ValueError):
+                return int(DEFAULT_SETTINGS[key])
         if key in BOOL_KEYS:
             return bool(value)
         lo, hi = SETTING_LIMITS[key]
@@ -156,6 +169,8 @@ SLIDERS = [
      "decimals": 2, "fmt": "{:.2f} s"},
     {"key": "hold_seconds", "label": "长按触发", "min": 1.0, "max": 5.0, "step": 0.25,
      "decimals": 2, "fmt": "{:.2f} s"},
+    {"key": "capsule_size", "label": "胶囊大小", "min": 0.65, "max": 1.40, "step": 0.05,
+     "decimals": 2, "fmt": "{:.2f}×"},
 ]
 SLIDER_BY_KEY = {s["key"]: s for s in SLIDERS}
 
@@ -207,8 +222,19 @@ class ControlPanel:
             "five_pinch_enabled": (196, ty, 242, ty + 26),
             "zoom_gate_enabled": (426, ty, 472, ty + 26),
         }
-        # 个人化自适应卡片（y=744..902）
-        ay = self._toggles_box[1] + 8
+        # 悬浮胶囊卡片（开启开关 + 胶囊大小滑块；小尺寸只显示图标）
+        cy = self._toggles_box[1] + SECTION_GAP
+        self._capsule_box = (cy, cy + CAPSULE_CARD_H)
+        self._capsule_switch_rect = (426, cy + 8, 472, cy + 34)
+        row_y = cy + 44
+        self._slider_rows["capsule_size"] = {
+            "top": row_y,
+            "bottom": row_y + ROW_H - 2,
+            "track_y": row_y + 31,
+            "rect": (CARD_X + 8, row_y - 3, CARD_X + CARD_W - 8, row_y + ROW_H - 5),
+        }
+        # 个人化自适应卡片
+        ay = self._capsule_box[1] + SECTION_GAP
         self._adaptive_box = (ay, ay + 158)
         self._adaptive_switch_rect = (426, ay + 8, 472, ay + 34)
         self._button_rects = {
@@ -271,6 +297,9 @@ class ControlPanel:
                 if self._inside(x, y, self._pad_rect(rect, 6)):
                     self._toggle(key)
                     return
+            if self._inside(x, y, self._pad_rect(self._capsule_switch_rect, 6)):
+                self._toggle("capsule_enabled")
+                return
             if self._inside(x, y, self._pad_rect(self._adaptive_switch_rect, 6)):
                 self._toggle("adaptive_enabled")
                 return
@@ -368,6 +397,24 @@ class ControlPanel:
         cx = (x1 - radius) if on else (x0 + radius)
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=knob_fill)
 
+    def _draw_slider_control(self, draw, key: str, val):
+        """绘制一条滑块的轨道与圆形手柄（标签和值由调用方绘制）。"""
+        spec = SLIDER_BY_KEY[key]
+        row = self._slider_rows[key]
+        ty2 = row["track_y"]
+        draw.rounded_rectangle([SLIDER_X0, ty2 - 3, SLIDER_X1, ty2 + 3],
+                               radius=3, fill=TRACK_BG)
+        frac = _clamp((float(val) - spec["min"]) / float(spec["max"] - spec["min"]), 0.0, 1.0)
+        hx = int(round(SLIDER_X0 + frac * (SLIDER_X1 - SLIDER_X0)))
+        if hx > SLIDER_X0:
+            draw.rounded_rectangle([SLIDER_X0, ty2 - 3, hx, ty2 + 3],
+                                   radius=3, fill=ACCENT)
+        dragging = self._dragging == key
+        r = 10 if dragging else 9
+        draw.ellipse([hx - r, ty2 - r, hx + r, ty2 + r], fill=CARD_BG)
+        draw.ellipse([hx - r, ty2 - r, hx + r, ty2 + r], outline=ACCENT, width=3)
+        draw.ellipse([hx - 3, ty2 - 3, hx + 3, ty2 + 3], fill=TEXT)
+
     def _signature(self):
         t = self.tuner
         tpart = None
@@ -451,19 +498,7 @@ class ControlPanel:
                        font=rs.font(rs.FONT_REG, 15), fill=TEXT_SOFT)
                 self._right_text(d, SLIDER_X1, row["top"], self._format_value(spec, val),
                                  rs.font(rs.FONT_BOLD, 15), TEXT)
-                ty2 = row["track_y"]
-                d.rounded_rectangle([SLIDER_X0, ty2 - 3, SLIDER_X1, ty2 + 3],
-                                    radius=3, fill=TRACK_BG)
-                frac = _clamp((float(val) - spec["min"]) / float(spec["max"] - spec["min"]), 0.0, 1.0)
-                hx = int(round(SLIDER_X0 + frac * (SLIDER_X1 - SLIDER_X0)))
-                if hx > SLIDER_X0:
-                    d.rounded_rectangle([SLIDER_X0, ty2 - 3, hx, ty2 + 3],
-                                        radius=3, fill=ACCENT)
-                dragging = self._dragging == key
-                r = 10 if dragging else 9
-                d.ellipse([hx - r, ty2 - r, hx + r, ty2 + r], fill=CARD_BG)
-                d.ellipse([hx - r, ty2 - r, hx + r, ty2 + r], outline=ACCENT, width=3)
-                d.ellipse([hx - 3, ty2 - 3, hx + 3, ty2 + 3], fill=TEXT)
+                self._draw_slider_control(d, key, val)
 
         # ---- 手势开关卡片 ----
         y0, y1 = self._toggles_box
@@ -480,6 +515,31 @@ class ControlPanel:
             d.text((label_x, rect[1] + 2), label, font=rs.font(rs.FONT_REG, 15),
                    fill=TEXT_SOFT if on else MUTED)
             self._draw_switch(d, rect, on)
+
+        # ---- 悬浮胶囊卡片（开启开关 + 大小滑块） ----
+        y0, y1 = self._capsule_box
+        d.rounded_rectangle([CARD_X, y0, CARD_X + CARD_W, y1], radius=13,
+                            fill=CARD_BG, outline=CARD_BORDER, width=1)
+        d.rounded_rectangle([CARD_X + 17, y0 + 11, CARD_X + 21, y0 + 29],
+                            radius=2, fill=CARD_DIVIDER)
+        d.text((CARD_X + 30, y0 + 8), "悬浮胶囊", font=rs.font(rs.FONT_BOLD, 17), fill=TEXT)
+        capsule_on = bool(self.settings.get("capsule_enabled"))
+        self._draw_switch(d, self._capsule_switch_rect, capsule_on)
+        # 大小滑块
+        cspec = SLIDER_BY_KEY["capsule_size"]
+        crow = self._slider_rows["capsule_size"]
+        cval = self._display_value("capsule_size")
+        d.text((CARD_X + 18, crow["top"]), cspec["label"],
+               font=rs.font(rs.FONT_REG, 15), fill=TEXT_SOFT if capsule_on else MUTED)
+        ctext = self._format_value(cspec, cval)
+        try:
+            if float(cval) <= CAPSULE_COMPACT_THRESHOLD:
+                ctext += " 仅图标"
+        except (TypeError, ValueError):
+            pass
+        self._right_text(d, SLIDER_X1, crow["top"], ctext,
+                         rs.font(rs.FONT_BOLD, 15), TEXT if capsule_on else MUTED)
+        self._draw_slider_control(d, "capsule_size", cval)
 
         # ---- 个人化自适应卡片 ----
         y0, y1 = self._adaptive_box
@@ -543,7 +603,8 @@ class ControlPanel:
         hint = "拖拽滑块实时生效 · 自动保存 · 按 C 显示或隐藏面板"
         hf = rs.font(rs.FONT_REG, 15)
         bb = d.textbbox((0, 0), hint, font=hf)
-        d.text(((PANEL_W - (bb[2] - bb[0])) // 2, 911), hint, font=hf, fill=MUTED)
+        d.text(((PANEL_W - (bb[2] - bb[0])) // 2, self._adaptive_box[1] + 10),
+               hint, font=hf, fill=MUTED)
 
         bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
         self._cache_img = bgr

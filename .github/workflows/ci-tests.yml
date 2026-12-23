@@ -31,7 +31,8 @@ jobs:
             "gesture_media/user_clip/hold_hotkeys/test_hold_hotkeys.py",
             "gesture_media/user_clip/iloveyou_right_click/test_iloveyou_right_click.py",
             "gesture_media/user_clip/victory_sensitivity/test_victory_sensitivity.py",
-            "gesture_media/user_clip/personal_adapt/test_personal_adapt.py"
+            "gesture_media/user_clip/personal_adapt/test_personal_adapt.py",
+            "gesture_media/user_clip/capsule/test_capsule.py"
           )
           $failed = @()
           foreach ($t in $tests) {
