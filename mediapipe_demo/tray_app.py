@@ -49,6 +49,7 @@ LR_LOADFROMFILE = 0x0010
 ID_TOGGLE_PANEL = 1001
 ID_TOGGLE_PREVIEW = 1002
 ID_QUIT = 1003
+ID_UPDATE = 1004
 
 SM_CXSMICON = 49
 SM_CYSMICON = 50
@@ -63,6 +64,8 @@ class TrayState:
         self.control_enabled = bool(control_enabled)
         self.panel_visible = False
         self.preview_visible = False
+        self.update_label = "检查更新"
+        self.update_busy = False
 
     def snapshot(self):
         with self._lock:
@@ -75,6 +78,15 @@ class TrayState:
     def set_preview_visible(self, visible: bool):
         with self._lock:
             self.preview_visible = bool(visible)
+
+    def set_update_info(self, label: str, busy: bool = False):
+        with self._lock:
+            self.update_label = str(label or "检查更新")
+            self.update_busy = bool(busy)
+
+    def update_snapshot(self):
+        with self._lock:
+            return self.update_label, self.update_busy
 
 
 if os.name == "nt":
@@ -130,6 +142,7 @@ class TrayApp:
       - QuickFinger · 接管中 / 模拟模式（状态行，不可点击）
       - 打开/收起设置面板
       - 打开/收起实时预览
+      - 检查更新 / 发现新版本·下载 / 安装并重启（由更新状态动态变化）
       - 退出 QuickFinger
     左键单击（含双击去抖）托盘图标 = 打开/收起设置面板。
     """
@@ -187,7 +200,7 @@ class TrayApp:
         return bool(self._icon_added and self._thread is not None and self._thread.is_alive())
 
     def poll_actions(self) -> list[str]:
-        """主循环每帧调用：取出托盘菜单触发的动作（toggle_panel / toggle_preview / quit）。"""
+        """主循环每帧调用：取出托盘菜单触发的动作（toggle_panel / toggle_preview / update_primary / quit）。"""
         actions = []
         while True:
             try:
@@ -370,6 +383,8 @@ class TrayApp:
             self._actions.put("toggle_panel")
         elif cmd == ID_TOGGLE_PREVIEW:
             self._actions.put("toggle_preview")
+        elif cmd == ID_UPDATE:
+            self._actions.put("update_primary")
         elif cmd == ID_QUIT:
             self._actions.put("quit")
 
@@ -393,8 +408,12 @@ class TrayApp:
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             panel_label = "收起设置面板" if panel_vis else "打开设置面板"
             preview_label = "收起实时预览" if preview_vis else "打开实时预览"
+            update_label, update_busy = self.state.update_snapshot()
             u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PANEL, panel_label)
             u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PREVIEW, preview_label)
+            u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            update_flags = MF_STRING | (MF_GRAYED if update_busy else 0)
+            u.AppendMenuW(menu, update_flags, ID_UPDATE, update_label)
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             u.AppendMenuW(menu, MF_STRING, ID_QUIT, "退出 QuickFinger")
             pt = wintypes.POINT()

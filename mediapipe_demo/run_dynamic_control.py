@@ -65,6 +65,7 @@ from control_panel import ControlPanel, PANEL_TITLE, PANEL_W, PANEL_H, UserSetti
 from float_capsule import FloatingCapsule
 from personal_adapt import VictoryPersonalTuner
 from tray_app import TrayApp, TrayState
+from updater import UpdateManager, get_current_version
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(ROOT, "assets")
@@ -2083,7 +2084,9 @@ def run(args):
         want_panel = bool(show and (getattr(args, "panel", False)
                                     or (is_camera and not getattr(args, "no_panel", False))))
 
-    panel = ControlPanel(controller, settings, tuner, control_enabled=args.control) if show else None
+    updater = UpdateManager() if show else None
+    panel = ControlPanel(controller, settings, tuner, control_enabled=args.control,
+                         updater=updater) if show else None
     panel_visible = bool(want_panel and panel is not None)
     preview_pinned = False
     panel_pinned = False
@@ -2102,6 +2105,10 @@ def run(args):
         tray_state = TrayState(control_enabled=args.control)
         tray_state.set_panel_visible(panel_visible)
         tray_state.set_preview_visible(preview_visible)
+        if updater is not None:
+            _usnap = updater.snapshot()
+            tray_state.set_update_info(_usnap.get("menu_label", "检查更新"),
+                                       bool(_usnap.get("busy", False)))
         tray = TrayApp(tray_state, icon_path=os.path.join(ASSETS, "tray_icon.ico"))
         try:
             tray_started = tray.start()
@@ -2131,6 +2138,9 @@ def run(args):
             panel_visible = False
             if tray_state is not None:
                 tray_state.set_panel_visible(False)
+    # 托盘桌面模式启动后在后台检查 GitHub Releases 最新版；离线/自动化可用 --no-update-check 关闭
+    if tray_enabled and updater is not None and not getattr(args, "no_update_check", False):
+        updater.start_check()
     # 悬浮胶囊：默认关闭，在控制面板「悬浮胶囊」开关开启；延迟到开启时才创建窗口线程
     capsule = None
     if show and os.name == "nt":
@@ -2192,6 +2202,12 @@ def run(args):
                     if tray_state is not None:
                         tray_state.set_panel_visible(False)
 
+            # ---- 同步托盘里的更新状态/菜单文案 ----
+            if tray_state is not None and updater is not None:
+                _usnap = updater.snapshot()
+                tray_state.set_update_info(_usnap.get("menu_label", "检查更新"),
+                                           bool(_usnap.get("busy", False)))
+
             # ---- 托盘菜单动作（主线程统一开关窗口/退出） ----
             if tray is not None:
                 quit_now = False
@@ -2237,8 +2253,15 @@ def run(args):
                             preview_window_live = False
                         if tray_state is not None:
                             tray_state.set_preview_visible(preview_visible)
+                    elif action == "update_primary":
+                        if updater is not None:
+                            updater.primary_action()
                 if quit_now:
                     break
+
+            # 安装并重启：主线程退出循环，保存统计后 os._exit(0)，由更新脚本等待退出并替换 exe
+            if updater is not None and updater.consume_restart_request():
+                break
 
             ok, frame = cap.read()
             if not ok:
@@ -2533,6 +2556,8 @@ def run(args):
             "started": bool(capsule_used),
             "position": [int(settings.get("capsule_x")), int(settings.get("capsule_y"))],
         },
+        "updater": (updater.snapshot() if updater is not None else {"enabled": False}),
+        "version": get_current_version(),
         "action_log": controller.action_log,
         "detect_fallback": ({"enabled": True, **fallback.summary()} if fallback is not None
                             else {"enabled": False}),
@@ -2587,6 +2612,8 @@ def main():
                    help="强制使用系统托盘模式（默认摄像头模式启用：启动只显示托盘，桌面不弹窗口）")
     p.add_argument("--no-tray", action="store_true",
                    help="不使用系统托盘（摄像头模式恢复启动即显示预览/面板的旧行为）")
+    p.add_argument("--no-update-check", action="store_true",
+                   help="启动时不自动检查 GitHub 最新发布版本（设置面板/托盘仍可手动检查）")
     p.add_argument("--save", default=None, help="保存标注后的视频路径")
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--no-show", action="store_true", help="不显示任何窗口，也不启用系统托盘（离线测试/无界面模式）")

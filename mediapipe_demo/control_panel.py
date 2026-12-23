@@ -12,12 +12,13 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 import run_stream as rs
+from updater import display_version, get_current_version
 
 # 注：OpenCV Win32 窗口标题按 ANSI 写入，中文会显示乱码且导致 FindWindowW 匹配失败，
 # 因此窗口标题统一用 ASCII；界面内部文字仍为中文。
 PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 500
-PANEL_H = 1054
+PANEL_H = 1200
 CARD_X = 12
 CARD_W = PANEL_W - 24
 SLIDER_X0 = 30
@@ -30,6 +31,7 @@ CAPSULE_CARD_H = 110
 CAPSULE_MIN_SCALE = 0.35
 CAPSULE_MAX_SCALE = 1.40
 CAPSULE_COMPACT_THRESHOLD = 0.80   # 与 float_capsule.COMPACT_THRESHOLD 保持一致
+UPDATE_CARD_H = 136
 
 # 统一单色暗黑主题（RGB）：黑/白/灰，不使用彩色强调色
 BG_TOP = (8, 8, 9)
@@ -186,10 +188,12 @@ SECTIONS = [
 class ControlPanel:
     """黑色控制面板：自绘界面 + 鼠标事件交互，实时修改控制器参数。"""
 
-    def __init__(self, controller, settings: UserSettings, tuner, control_enabled: bool = False):
+    def __init__(self, controller, settings: UserSettings, tuner, control_enabled: bool = False,
+                 updater=None):
         self.controller = controller
         self.settings = settings
         self.tuner = tuner
+        self.updater = updater
         self.control_enabled = bool(control_enabled)
         self._dragging = None
         self._cache_img = None
@@ -243,6 +247,11 @@ class ControlPanel:
             "calibrate": (28, ay + 100, 292, ay + 146),
             "reset_adaptive": (304, ay + 100, 472, ay + 146),
         }
+        # 软件更新卡片（当前版本 / 状态 / 主操作 + 打开发布页）
+        uy = self._adaptive_box[1] + SECTION_GAP
+        self._update_box = (uy, uy + UPDATE_CARD_H)
+        self._button_rects["update_primary"] = (28, uy + 84, 286, uy + 122)
+        self._button_rects["open_release"] = (300, uy + 84, 472, uy + 122)
 
     # ------------------------------------------------------------------ 参数应用
     def apply_key(self, key: str, value):
@@ -353,9 +362,17 @@ class ControlPanel:
         self.settings.save()
 
     def _click_button(self, name: str):
+        self._force_render = True
+        if name == "update_primary":
+            if self.updater is not None:
+                self.updater.primary_action()
+            return
+        if name == "open_release":
+            if self.updater is not None:
+                self.updater.open_release_page()
+            return
         if self.tuner is None:
             return
-        self._force_render = True
         if name == "calibrate":
             if self.tuner.calibrating:
                 self.tuner.cancel_calibration()
@@ -383,6 +400,31 @@ class ControlPanel:
     def _right_text(draw, x_right, y, text, font, fill):
         bb = draw.textbbox((0, 0), text, font=font)
         draw.text((x_right - (bb[2] - bb[0]), y), text, font=font, fill=fill)
+
+    @staticmethod
+    def _draw_centered_label(draw, rect, label, font, fill):
+        bb = draw.textbbox((0, 0), label, font=font)
+        draw.text(((rect[0] + rect[2]) // 2 - (bb[2] - bb[0]) // 2,
+                   rect[1] + (rect[3] - rect[1] - (bb[3] - bb[1])) // 2 - bb[1]),
+                  label, font=font, fill=fill)
+
+    @staticmethod
+    def _fit_text(draw, text, font, max_width):
+        """单行文本超宽时截断加省略号（不改变字号，避免出现小字）。"""
+        text = str(text)
+        if max_width <= 0:
+            return ""
+        bb = draw.textbbox((0, 0), text, font=font)
+        if bb[2] - bb[0] <= max_width:
+            return text
+        base = text
+        while len(base) > 1:
+            base = base[:-1]
+            trial = base + "…"
+            bb = draw.textbbox((0, 0), trial, font=font)
+            if bb[2] - bb[0] <= max_width:
+                return trial
+        return "…"
 
     @staticmethod
     def _draw_switch(draw, rect, on: bool, accent=None):
@@ -431,11 +473,27 @@ class ControlPanel:
                 round(float(t.thresholds.get("ring_max", 0.0)), 3),
                 round(float(t.thresholds.get("sep_min", 0.0)), 3),
             )
+        upart = None
+        if self.updater is not None:
+            try:
+                u = self.updater.snapshot()
+                upart = (
+                    u.get("state"),
+                    u.get("latest_version"),
+                    int(u.get("progress_pct", 0) or 0),
+                    u.get("message"),
+                    u.get("primary_label"),
+                    u.get("primary_action"),
+                    u.get("error"),
+                )
+            except Exception:
+                upart = None
         return (
             tuple(self.settings.values.get(k) for k in DEFAULT_SETTINGS),
             tpart,
             self.control_enabled,
             self._dragging,
+            upart,
         )
 
     # ------------------------------------------------------------------ 渲染
@@ -601,11 +659,91 @@ class ControlPanel:
                 secondary[1] + (secondary[3] - secondary[1] - (bb[3] - bb[1])) // 2 - bb[1]),
                label, font=lf, fill=TEXT_SOFT)
 
+        # ---- 软件更新卡片 ----
+        y0, y1 = self._update_box
+        d.rounded_rectangle([CARD_X, y0, CARD_X + CARD_W, y1], radius=13,
+                            fill=CARD_BG, outline=CARD_BORDER, width=1)
+        d.rounded_rectangle([CARD_X + 17, y0 + 11, CARD_X + 21, y0 + 29],
+                            radius=2, fill=CARD_DIVIDER)
+        d.text((CARD_X + 30, y0 + 8), "软件更新", font=rs.font(rs.FONT_BOLD, 17), fill=TEXT)
+        uf = rs.font(rs.FONT_REG, 15)
+        state = None
+        if self.updater is not None:
+            try:
+                state = self.updater.snapshot()
+            except Exception:
+                state = None
+        progress = None
+        if state is None:
+            status_text = f"当前版本 {display_version(get_current_version())} · 更新模块未启用"
+            status_color = MUTED
+            primary_label = "检查更新"
+            primary_enabled = False
+            secondary_enabled = False
+        else:
+            cur_ver = display_version(state.get("current_version") or get_current_version())
+            latest_ver = display_version(state.get("latest_version") or "")
+            st = state.get("state")
+            if st == "idle":
+                status_text = f"当前版本 {cur_ver} · 点击检查更新"
+            elif st == "checking":
+                status_text = f"当前版本 {cur_ver} · 正在检查更新…"
+            elif st == "up_to_date":
+                status_text = f"当前版本 {cur_ver} · 已是最新版本"
+            elif st == "available":
+                status_text = f"当前 {cur_ver} → 最新 {latest_ver}"
+            elif st == "downloading":
+                status_text = f"正在下载 {latest_ver} · {int(state.get('progress_pct', 0) or 0)}%"
+            elif st == "ready":
+                status_text = f"更新包 {latest_ver} 已下载"
+            elif st == "installing":
+                status_text = f"正在安装 {latest_ver}，即将重启…"
+            elif st == "error":
+                status_text = str(state.get("message") or "检查更新失败")
+            else:
+                status_text = str(state.get("message") or f"当前版本 {cur_ver}")
+            status_color = (TEXT if st in ("available", "ready", "downloading", "installing")
+                            else (MUTED if st == "error" else TEXT_SOFT))
+            primary_label = str(state.get("primary_label") or "检查更新")
+            primary_enabled = not bool(state.get("busy"))
+            secondary_enabled = True
+            if st in ("downloading", "ready", "installing"):
+                try:
+                    progress = _clamp(float(state.get("progress", 0.0) or 0.0), 0.0, 1.0)
+                except (TypeError, ValueError):
+                    progress = 0.0
+        status_text = self._fit_text(d, status_text, uf, CARD_W - 40)
+        d.text((CARD_X + 18, y0 + 40), status_text, font=uf, fill=status_color)
+        if progress is not None:
+            bx0, bx1 = SLIDER_X0, SLIDER_X1
+            by0, by1 = y0 + 66, y0 + 72
+            d.rounded_rectangle([bx0, by0, bx1, by1], radius=3, fill=TRACK_BG)
+            if progress > 0:
+                fill_x = bx0 + max(6, int((bx1 - bx0) * progress))
+                d.rounded_rectangle([bx0, by0, min(fill_x, bx1), by1], radius=3, fill=ACCENT)
+        pf = rs.font(rs.FONT_BOLD, 16)
+        primary = self._button_rects["update_primary"]
+        if primary_enabled:
+            d.rounded_rectangle(list(primary), radius=11, fill=ACCENT)
+            primary_fill = (14, 14, 16)
+        else:
+            d.rounded_rectangle(list(primary), radius=11, fill=(30, 30, 33),
+                                outline=(66, 66, 71), width=1)
+            primary_fill = MUTED
+        plabel = self._fit_text(d, primary_label, pf, primary[2] - primary[0] - 24)
+        self._draw_centered_label(d, primary, plabel, pf, primary_fill)
+        secondary = self._button_rects["open_release"]
+        d.rounded_rectangle(list(secondary), radius=11, fill=(30, 30, 33),
+                            outline=(72, 72, 77), width=1)
+        slabel = self._fit_text(d, "打开发布页", pf, secondary[2] - secondary[0] - 20)
+        self._draw_centered_label(d, secondary, slabel, pf,
+                                  TEXT_SOFT if secondary_enabled else DIM)
+
         # ---- 底部提示 ----
         hint = "拖拽滑块实时生效 · 自动保存 · 按 C 显示或隐藏面板"
         hf = rs.font(rs.FONT_REG, 15)
         bb = d.textbbox((0, 0), hint, font=hf)
-        d.text(((PANEL_W - (bb[2] - bb[0])) // 2, self._adaptive_box[1] + 10),
+        d.text(((PANEL_W - (bb[2] - bb[0])) // 2, self._update_box[1] + 10),
                hint, font=hf, fill=MUTED)
 
         bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
