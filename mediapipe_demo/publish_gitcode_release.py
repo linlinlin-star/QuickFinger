@@ -32,6 +32,8 @@ import glob as globlib
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -247,6 +249,26 @@ class GitCodeClient:
                 break
         return tags
 
+    def get_tag_sha(self, tag, max_pages=5):
+        """从 /tags 列表查询某个 tag 当前指向的 commit sha（不单独请求 /tags/{tag} 以免匿名 401）。"""
+        target = str(tag)
+        for page in range(1, max_pages + 1):
+            status, data = self._api("GET", "/tags", params={"per_page": 100, "page": page}, auth=False)
+            if status not in (200, 201):
+                return None
+            items = self._json(data)
+            if not isinstance(items, list):
+                return None
+            for item in items:
+                if isinstance(item, dict) and str(item.get("name") or "") == target:
+                    commit = item.get("commit")
+                    if isinstance(commit, dict):
+                        return str(commit.get("sha") or "").strip() or None
+                    return None
+            if len(items) < 100:
+                break
+        return None
+
     def create_tag(self, tag, ref, message=""):
         status, data = self._api(
             "POST", "/tags",
@@ -257,14 +279,25 @@ class GitCodeClient:
         return False, f"HTTP {status} {_error_message(data)}"
 
     def ensure_tag(self, tag, ref=None, message=""):
-        """确保 GitCode 仓库上存在 tag。返回 (是否新建, 使用的 ref)。"""
+        """确保 GitCode 仓库上存在 tag 且指向预期提交。返回 (是否新建, 使用的 ref)。
+
+        显式传入 ref（例如 CI 的 GITHUB_SHA）时绝不回退 main：
+        否则会出现二进制是新版、tag 却指向旧提交的历史错位。
+        若同名 tag 已存在但指向另一个提交，直接报错而不是把新二进制挂到旧源码标签下。
+        """
+        existing_sha = self.get_tag_sha(tag)
         if tag in self.list_tags():
+            ref_s = str(ref or "").strip()
+            if (re.fullmatch(r"[0-9a-fA-F]{40}", ref_s) and existing_sha
+                    and re.fullmatch(r"[0-9a-fA-F]{40}", existing_sha)
+                    and existing_sha.lower() != ref_s.lower()):
+                raise PublishError(
+                    f"GitCode 标签 {tag} 已存在，但指向提交 {existing_sha[:12]}…，"
+                    f"与本次发布提交 {ref_s[:12]}… 不一致。拒绝把新二进制挂到错误的源码标签下；"
+                    "请确认标签指向正确提交后再发布。"
+                )
             return False, ""
-        candidates = []
-        if ref:
-            candidates.append(str(ref))
-        if all(c.lower() != DEFAULT_TAG_REF.lower() for c in candidates):
-            candidates.append(DEFAULT_TAG_REF)
+        candidates = [str(ref)] if ref else [DEFAULT_TAG_REF]
         errors = []
         for cand in candidates:
             ok, msg = self.create_tag(tag, cand, message)
@@ -276,8 +309,8 @@ class GitCodeClient:
             errors.append(f"refs={cand} -> {msg}")
         raise PublishError(
             f"在 GitCode 创建标签 {tag} 失败：" + "；".join(errors)
-            + "。常见原因：GitCode 镜像仓库还没同步到该提交（等镜像同步后重跑即可），"
-              "或在 GitCode 仓库里先手动创建同名标签后再重跑。"
+            + "。GitCode 镜像仓库很可能尚未同步该提交（显式指定 ref 时不会回退到 main，避免 tag 指错源码）；"
+              "请在 CI 使用 --sync-tag 先把标签引用推送到 GitCode，或确认提交已同步到 GitCode 后重跑。"
         )
 
     # ---------- Release ----------
@@ -387,6 +420,33 @@ class GitCodeClient:
         return hasher.hexdigest(), size, head
 
 
+def sync_tag_ref(owner, repo, tag, token, ref=None, git_username="oauth2", cwd=None):
+    """用 git push 把本地 tag（或指定 commit）推送到 GitCode 仓库 refs/tags/<tag>。
+
+    直接把 refs/tags/<tag> 推到远端即可让 GitCode 获得该 tag 指向的真实 commit 对象，
+    无需强推 main 分支；日志中的令牌一律打码。返回 (是否成功, 输出摘要)。
+    """
+    owner_path = urllib.parse.quote(str(owner), safe="/")
+    repo_name = urllib.parse.quote(str(repo), safe="")
+    user_enc = urllib.parse.quote(str(git_username or "oauth2"), safe="")
+    token_enc = urllib.parse.quote(str(token), safe="")
+    url = f"https://{user_enc}:{token_enc}@gitcode.com/{owner_path}/{repo_name}.git"
+    src_ref = f"refs/tags/{tag}" if not ref else str(ref)
+    spec = f"{src_ref}:refs/tags/{tag}"
+    work_dir = cwd or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = ["git", "-c", "credential.helper=", "push", url, spec]
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        r = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=300)
+    except Exception as exc:
+        return False, f"git push 执行异常：{str(exc).replace(str(token), '***')}"
+    out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    out = out.replace(str(token), "***").replace(token_enc, "***")
+    return (r.returncode == 0), _short(out, 400)
+
+
 def publish_release(
     *,
     tag,
@@ -402,6 +462,8 @@ def publish_release(
     prerelease=False,
     keep_existing=False,
     required_assets=REQUIRED_ASSETS,
+    sync_tag=False,
+    git_username="oauth2",
     log=print,
 ):
     """创建/更新 GitCode Release 并上传附件，最后匿名下载逐字节校验哈希。"""
@@ -420,6 +482,14 @@ def publish_release(
     file_paths = expand_files(files)
     require_assets_check({os.path.basename(p) for p in file_paths}, required_assets)
     client = GitCodeClient(owner=owner, repo=repo, api_base=api_base, token=token)
+
+    if sync_tag and tag not in client.list_tags():
+        ok_push, out_push = sync_tag_ref(owner, repo, tag, token, ref=ref,
+                                         git_username=git_username)
+        if ok_push:
+            log(f"[gitcode] 已通过 git push 同步标签 {tag} 到 GitCode")
+        else:
+            log(f"[gitcode] 同步标签 {tag} 的 git push 未成功（将重查远端）：{out_push}")
 
     tag_created, used_ref = client.ensure_tag(tag, ref=ref, message=f"QuickFinger {tag}")
     if tag_created:
@@ -598,7 +668,11 @@ def build_arg_parser():
     parser.add_argument("--files", nargs="+", default=None, metavar="PATH",
                         help="要上传的附件路径，支持通配符，如 --files release/*.exe")
     parser.add_argument("--ref", default=None,
-                        help="GitCode 缺少该标签时用于创建标签的起点（提交 SHA 或分支名，默认再回退 main）")
+                        help="GitCode 缺少该标签时用于创建标签的起点（提交 SHA 或分支名；显式指定后不会静默回退 main）")
+    parser.add_argument("--sync-tag", action="store_true",
+                        help="创建 tag 前先用 git push 把本地 refs/tags/<tag> 或 --ref 推送到 GitCode（确保指向真实发布提交）")
+    parser.add_argument("--git-username", default="oauth2",
+                        help="--sync-tag 执行 git push 时 HTTPS 用户名（默认 oauth2，密码使用 GITCODE_TOKEN）")
     parser.add_argument("--owner", default=DEFAULT_OWNER, help=f"GitCode 仓库 owner（默认 {DEFAULT_OWNER}）")
     parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitCode 仓库名（默认 {DEFAULT_REPO}）")
     parser.add_argument("--api-base", default=DEFAULT_API_BASE, help=f"API 根地址（默认 {DEFAULT_API_BASE}）")
@@ -632,7 +706,8 @@ def main(argv=None):
                 tag=args.tag, title=args.title, body=args.body, body_file=args.body_file,
                 files=args.files, owner=args.owner, repo=args.repo, api_base=args.api_base,
                 token=args.token, ref=args.ref, prerelease=args.prerelease,
-                keep_existing=args.keep_existing, required_assets=required, log=print,
+                keep_existing=args.keep_existing, required_assets=required,
+                sync_tag=args.sync_tag, git_username=args.git_username, log=print,
             )
     except PublishError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

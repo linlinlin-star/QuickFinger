@@ -109,16 +109,27 @@ s.feed("None", 40, lms=V_LM)
 check("T2 V 几何按住 40 帧 → 只点 1 次", s.c("left_click") == 1,
       f"left={s.c('left_click')} static={s.ctrl.static_gesture}")
 
-# T3 其它 8 种手势的关键点（标签 None）不应被 V 几何误触
+# T3 其它非 V 手势的关键点（标签 None）不应误触左键；iloveyou 几何补位只右键（设计行为，见手背漏标签补位）
 s = Seq()
 s.feed("None", 3)
-for nm in ("open_palm", "closed_fist", "pointing_up", "iloveyou", "thumb_up", "thumb_down",
+other_left = 0
+other_right = 0
+for nm in ("open_palm", "closed_fist", "pointing_up", "thumb_up", "thumb_down",
            "two_fingers", "pinch"):
+    l0, r0 = s.c("left_click"), s.c("right_click")
     s.feed("None", 10, lms=LMS[nm])
-    s.feed("None", 4)  # 松开，让状态回 None
-check("T3 其它 8 种手势关键点（标签 None）→ 不误触左键",
-      s.c("left_click") == 0 and s.c("right_click") == 0,
-      f"left={s.c('left_click')} right={s.c('right_click')} static={s.ctrl.static_gesture}")
+    s.feed("None", 14)  # 松开，让状态回 None 并超过重武装窗口
+    other_left += s.c("left_click") - l0
+    other_right += s.c("right_click") - r0
+l0, r0 = s.c("left_click"), s.c("right_click")
+s.feed("None", 12, lms=LMS["iloveyou"])
+s.feed("None", 14)
+il_left = s.c("left_click") - l0
+il_right = s.c("right_click") - r0
+check("T3 非 V 非我爱你手势不误触点击；iloveyou 标签 None 时几何补位只右键 1 次、不误点左键",
+      other_left == 0 and other_right == 0 and il_left == 0 and il_right == 1
+      and s.c("left_click") == 0 and s.c("right_click") == 1,
+      f"other_l/r={other_left}/{other_right} il_l/r={il_left}/{il_right} static={s.ctrl.static_gesture}")
 
 # T4 连续两次剪刀手：V 6 帧 → 松手（无手）10 帧 → V 6 帧 → 左键 2 次
 s = Seq()
@@ -155,12 +166,17 @@ s.feed("Victory", 8, lms=None)
 check("T7 仅 Victory 标签（无关键点）仍左键 1 次", s.c("left_click") == 1,
       f"left={s.c('left_click')}")
 
-# T8 我爱妳手势（ILoveYou）仍为右键 1 次、不会变左键
+# T8 我爱你手势（ILoveYou 标签 + 关键点几何）仍为右键 1 次、不会变左键；无关键点时被几何门限拦截
 s = Seq()
 s.feed("None", 3)
-s.feed("ILoveYou", 12, lms=None)
-check("T8 ILoveYou 仍右键 1 次", s.c("right_click") == 1 and s.c("left_click") == 0,
-      f"right={s.c('right_click')} left={s.c('left_click')}")
+s.feed("ILoveYou", 12, lms=LMS["iloveyou"])
+s_gate = Seq()
+s_gate.feed("None", 3)
+s_gate.feed("ILoveYou", 12, lms=None)
+check("T8 ILoveYou 带几何仍右键 1 次，无几何标签误报被拦截",
+      s.c("right_click") == 1 and s.c("left_click") == 0
+      and s_gate.c("right_click") == 0 and s_gate.c("left_click") == 0,
+      f"right={s.c('right_click')} left={s.c('left_click')} gate_right={s_gate.c('right_click')}")
 
 # T9 几何阈值自检：victory 样图 9 项全过；其余 8 张图 0 项通过
 ctrl = dmc.DynamicMouseController(dmc.DryRunBackend(1920, 1080), 1920, 1080)

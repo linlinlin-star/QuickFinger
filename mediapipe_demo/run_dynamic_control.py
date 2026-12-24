@@ -58,6 +58,7 @@ import ctypes
 import json
 import math
 import os
+import queue
 import statistics
 import subprocess
 import sys
@@ -86,7 +87,16 @@ from i18n import normalize_lang, tr, tr_capsule, tr_toast, tr_updater
 from mapping_panel import MappingPanel, MAPPING_TITLE, MAP_W, MAP_H
 from personal_adapt import VictoryPersonalTuner
 from tray_app import TrayApp, TrayState
-from updater import UpdateManager, get_current_version
+from updater import (AUTO_UPDATE_INTERVAL_S, UpdateManager, display_version,
+                     get_current_version, notify_update_boot_ok)
+from instance_lock import SingleInstanceLock
+import autostart as autostart_mod
+from camera_guard import CameraGuard
+from custom_gesture_runtime import (
+    CustomGestureRuntime,
+    custom_toast_zh,
+)
+from runtime_state import load_takeover_enabled, save_takeover_enabled
 from window_icon import apply_window_icon, set_process_app_user_model_id
 
 def _resource_root():
@@ -1361,6 +1371,12 @@ class DynamicMouseController:
         # 个人化自适应：V 几何阈值（可由 VictoryPersonalTuner 动态调整）
         self.victory_thresholds = self.base_victory_thresholds()
         self.adaptive_tuner = None
+        # 自定义手势（默认不挂载 = 旧行为不变；正式入口 run() 挂载 CustomGestureRuntime）
+        self.custom_runtime = None
+        self.custom_gesture_counts = collections.Counter()
+        self.last_landmarks = None
+        self._custom_engaged = False
+        self.camera_active = True
 
         # 去抖后的稳定状态："None" / "pinch" / "two_finger"
         self._last_raw = "None"
@@ -1548,6 +1564,11 @@ class DynamicMouseController:
             self._reset_swipe_state()
             self._reset_pointing_arrows()
             self._two_absent_since = None
+            if self.custom_runtime is not None:
+                self.custom_runtime.reset()
+            self._custom_engaged = False
+            self.last_landmarks = None
+            self.camera_active = False
             setter = getattr(self.backend, "set_takeover", None)
             if callable(setter):
                 setter(False)
@@ -1578,10 +1599,73 @@ class DynamicMouseController:
             self._five_grace = 0
             self._reset_swipe_state()
             self._reset_pointing_arrows()
+            if self.custom_runtime is not None:
+                self.custom_runtime.reset()
+            self._custom_engaged = False
             self.takeover_enabled = True
             self._toast("已恢复接管 · 手势控制已开启", CYAN, clock)
             self._log(clock, "takeover_on",
                       x=int(round(self.x)), y=int(round(self.y)))
+
+    def _release_for_custom(self, clock: float):
+        """自定义手势命中期间：只在本轮首次进入时清理一次内置连续状态，之后锁定抑制。"""
+        if self._custom_engaged:
+            return
+        self._custom_engaged = True
+        if self.voice_input_active:
+            self._stop_voice_input(clock, "custom_gesture")
+        if self._drag_active:
+            self._stop_drag(clock, "custom_gesture")
+        try:
+            self.backend.left_up()
+        except Exception:
+            pass
+        self._stop_zoom(clock, "custom_gesture")
+        self._pinch_smooth = self._pinch_applied = self.pinch_anchor = None
+        self._drag_smooth = self._drag_applied = None
+        self._reset_swipe_state()
+        self._reset_pointing_arrows()
+        self._hold_gesture = None
+        self._hold_fired = False
+        self._voice_hold_since = None
+        self._voice_absent_since = None
+        self._thumb_up_since = None
+        self._rock_since = None
+        self._rock_active = False
+        self._iloveyou_active = False
+        self._click_done_gesture = None
+        self._click_absent_since = None
+        self._static_last_raw = "None"
+        self._static_raw_count = 0
+        self._last_raw = "None"
+        self._raw_count = 0
+        self._pinch_out_count = 0
+        self._two_grace = 0
+        self._five_grace = 0
+        self._two_absent_since = None
+        self.stable_pose = "None"
+        self.raw_pose = "None"
+        self.static_gesture = "None"
+        self.static_score = 0.0
+
+    def _fire_custom_action(self, fired: dict, clock: float):
+        """执行自定义手势绑定的离散动作（left / right / double / enter）并反馈气泡。"""
+        name = str(fired.get("name") or "")
+        action = str(fired.get("action") or "left")
+        if action == "right":
+            self.backend.right_click()
+        elif action == "double":
+            self.backend.double_click()
+        elif action == "enter":
+            self.backend.enter_key()
+        else:
+            action = "left"
+            self.backend.left_click()
+        self.custom_gesture_counts[name] += 1
+        self.custom_gesture_counts[f"action:{action}"] += 1
+        self._toast(custom_toast_zh(name, action), CYAN, clock)
+        self._log(clock, "custom_gesture", name=name, mapped_action=action,
+                  x=int(round(self.x)), y=int(round(self.y)))
 
     def detect_pose(self, lms):
         """返回 (raw_pose, metrics)。只看 21 个关键点的几何关系，不依赖内置手势分类。"""
@@ -2905,10 +2989,12 @@ class DynamicMouseController:
         clock = ts_ms / 1000.0
         self.clock = clock
         lms = info["landmarks"] if info else None
+        self.last_landmarks = lms
         raw_pose, metrics = self.detect_pose(lms)
         self.metrics = metrics
         # 已取消接管（保底分支；摄像头模式下主循环已释放摄像头并停止推理）：不驱动任何鼠标/键盘/调节模式动作
         if not self.takeover_enabled:
+            self._custom_engaged = False
             self.raw_pose = "None"
             self.stable_pose = "None"
             self.static_gesture = "None"
@@ -2999,7 +3085,24 @@ class DynamicMouseController:
             if self.STATIC_GESTURES_ENABLED:
                 self._update_static(info, clock,
                                     allowed=(self.stable_pose == "None" and raw_pose == "None"))
+            if self.custom_runtime is not None:
+                self.custom_runtime.reset()
+            self._custom_engaged = False
             return self.stable_pose
+
+        # ---- 自定义手势：接管开启且非音量/亮度/缩放模式时生效；命中手型期间抑制内置手势 ----
+        if self.custom_runtime is not None and self.custom_runtime.has_gestures():
+            cres = self.custom_runtime.update(lms, clock)
+            if cres.get("matched"):
+                self._release_for_custom(clock)
+                fired = cres.get("fired")
+                if fired:
+                    self._fire_custom_action(fired, clock)
+                return self.stable_pose
+        if self._custom_engaged:
+            self._custom_engaged = False
+            self._last_raw = "None"
+            self._raw_count = 0
 
         # 捏合移动只在“稳定捏合 + 当前帧仍是捏合手型”时生效：
         # 松开的第 1 帧就立即停止，避免去抖延迟期间用松开后的手部位置拖动指针
@@ -3046,6 +3149,7 @@ class DynamicMouseController:
             "static_gesture": self.static_gesture,
             "six_up_gate": bool(self.SIX_UP_GATE_ENABLED),
             "click_counts": dict(self.click_counts),
+            "custom_gesture_counts": dict(self.custom_gesture_counts),
             "hold_counts": dict(self.hold_counts),
             "voice_input_active": bool(self.voice_input_active),
             "voice_input_counts": dict(self.voice_input_counts),
@@ -3937,6 +4041,25 @@ def _make_paused_frame(base_bgr):
 
 
 def run(args):
+    # 单实例保护：正常 GUI/托盘模式只允许一个实例接管摄像头与鼠标；第二实例唤起首实例设置面板后退出
+    inst_lock = None
+    _show_requested = threading.Event()
+    if not bool(getattr(args, "no_show", False)) and os.name == "nt":
+        allow_multi = (bool(getattr(args, "allow_multiple", False))
+                       or os.environ.get("QUICKFINGER_ALLOW_MULTIPLE") == "1")
+        if not allow_multi:
+            inst_lock = SingleInstanceLock()
+            if not inst_lock.acquire():
+                is_startup_launch = bool(getattr(args, "startup", False))
+                if not is_startup_launch:
+                    inst_lock.signal_show_existing()
+                inst_lock.close()
+                print("QuickFinger 已在运行，" + (
+                    "开机自启动静默退出" if is_startup_launch
+                    else "已唤起现有实例（--allow-multiple 可强制多开）"), flush=True)
+                return None
+            inst_lock.start_listener(lambda: _show_requested.set())
+
     src = args.source
     is_camera = src.isdigit()
 
@@ -3953,18 +4076,21 @@ def run(args):
             return None
         return c
 
+    cam_guard = CameraGuard() if is_camera else None
     if is_camera:
         cap = _open_camera()
-        if cap is None:
-            raise RuntimeError(f"无法打开输入源：{src}")
         src_fps = 30.0
+        if cap is None:
+            # 启动时摄像头被占用/未插好/驱动异常：不抛异常闪退，进入后台自动重连
+            cam_guard.mark_offline(time.monotonic(), delay_s=1.0)
+            print(f"CAMERA -> 启动时无法打开摄像头 {src}，程序保持驻留并自动重连", flush=True)
     else:
         cap = cv2.VideoCapture(src)
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         if src_fps <= 1 or src_fps > 240:
             src_fps = 30.0
-    if cap is None:
-        raise RuntimeError(f"无法打开输入源：{src}")
+        if cap is None:
+            raise RuntimeError(f"无法打开输入源：{src}")
 
     # 加载持久化用户设置（控制面板滑块/开关），优先级：显式 CLI > 设置文件 > 默认值
     settings_path = getattr(args, "settings", None) or os.path.join(OUTPUTS, "user_settings.json")
@@ -3992,8 +4118,17 @@ def run(args):
         sw, sh = get_screen_size()
         backend = DryRunBackend(sw, sh)
     # 真实接管运行时可从托盘右键“取消接管 / 恢复接管”；纯模拟（DryRunBackend）不支持切换
-    control_live = bool(args.control)
+    # 接管状态持久化：仅对真实接管 + 摄像头场景持久化（重启/更新重启后保持用户上次选择），
+    # 离线视频与 --no-control 模拟测试不读写持久化状态，避免互相污染。
+    runtime_state_path = getattr(args, "runtime_state", None) or os.path.join(OUTPUTS, "runtime_state.json")
+    if not os.path.isabs(runtime_state_path):
+        runtime_state_path = os.path.join(ROOT, runtime_state_path)
     control_toggleable = callable(getattr(backend, "set_takeover", None))
+    persist_takeover = bool(args.control and is_camera and control_toggleable)
+    control_live = (load_takeover_enabled(runtime_state_path)
+                    if persist_takeover else bool(args.control))
+    if persist_takeover:
+        save_takeover_enabled(runtime_state_path, control_live)
 
     controller = DynamicMouseController(
         backend, backend.screen_w, backend.screen_h,
@@ -4016,6 +4151,14 @@ def run(args):
     controller.VOLUME_INVERT = bool(settings.get("volume_invert"))
     controller.ui_lang = normalize_lang(settings.get("language"))
     controller.STATIC_CLICK = normalize_mapping(settings.get("mapping"))
+    # 自定义手势运行时：模板存用户数据目录（打包版 %APPDATA%/QuickFinger，源码版 outputs/）
+    custom_gestures_path = getattr(args, "custom_gestures", None) or os.path.join(OUTPUTS, "custom_gestures.json")
+    if not os.path.isabs(custom_gestures_path):
+        custom_gestures_path = os.path.join(ROOT, custom_gestures_path)
+    controller.custom_runtime = CustomGestureRuntime(custom_gestures_path)
+    if persist_takeover and not control_live:
+        # 用户上次退出/更新前选择了“取消接管”：本次启动同样保持取消接管
+        controller.set_takeover(False, 0.0)
     if getattr(args, "no_five_pinch", False):
         controller.FIVE_PINCH_ENABLED = False
         settings.set("five_pinch_enabled", False)
@@ -4071,8 +4214,18 @@ def run(args):
         # 旧窗口行为：显式 --panel 或摄像头模式默认显示控制面板；离线视频默认不显示
         want_panel = bool(show and (getattr(args, "panel", False)
                                     or (is_camera and not getattr(args, "no_panel", False))))
+    if getattr(args, "startup", False):
+        # 开机自启动入口：强制静默进托盘，不弹任何桌面窗口
+        preview_visible = False
+        want_panel = False
 
     updater = UpdateManager() if show else None
+    if updater is not None:
+        try:
+            from updater import sync_installer_metadata
+            sync_installer_metadata()   # 自更新只换 exe 不走安装包：同步「应用和功能」里的版本号显示
+        except Exception:
+            pass
     panel = ControlPanel(controller, settings, tuner, control_enabled=control_live,
                          updater=updater) if show else None
     panel_visible = bool(want_panel and panel is not None)
@@ -4130,7 +4283,8 @@ def run(args):
             _usnap = updater.snapshot()
             tray_state.set_update_info(tr_updater(_usnap.get("menu_label", "检查更新"),
                                                   settings.get("language")),
-                                       bool(_usnap.get("busy", False)))
+                                       bool(_usnap.get("busy", False))
+                                       and _usnap.get("primary_action") != "cancel_download")
         tray = TrayApp(tray_state, icon_path=APP_ICON_PATH)
         try:
             tray_started = tray.start()
@@ -4161,7 +4315,10 @@ def run(args):
             panel_visible = False
             if tray_state is not None:
                 tray_state.set_panel_visible(False)
-    # 托盘桌面模式启动后在后台检查 GitHub Releases 最新版；离线/自动化可用 --no-update-check 关闭
+    # 托盘桌面模式启动后在后台检查最新版；常驻期间每 AUTO_UPDATE_INTERVAL_S 复检；--no-update-check 关闭
+    _last_auto_update_check = time.monotonic()
+    _last_up_notify_sig = None
+    _last_up_state = [None]
     if tray_enabled and updater is not None and not getattr(args, "no_update_check", False):
         updater.start_check()
     # 悬浮胶囊：默认关闭，在控制面板「悬浮胶囊」开关开启；延迟到开启时才创建窗口线程
@@ -4199,8 +4356,175 @@ def run(args):
     last_hand_wall = -1e9
     last_fallback_probe_wall = -1e9
     t_loop0 = time.perf_counter()
+    cam_offline_notified = False
+    cam_open_q = queue.Queue(maxsize=1)
+    cam_open_busy = threading.Event()
+
+    def _request_camera_reopen() -> bool:
+        """非阻塞发起一次后台摄像头重连；上一次后台重连未结束时直接跳过，主线程 UI/托盘永不卡死。"""
+        if cam_open_busy.is_set():
+            return False
+        cam_open_busy.set()
+
+        def _worker():
+            c = None
+            try:
+                c = _open_camera()
+            except Exception:
+                c = None
+            try:
+                cam_open_q.put_nowait(c)
+            except queue.Full:
+                if c is not None:
+                    try:
+                        c.release()
+                    except Exception:
+                        pass
+            finally:
+                cam_open_busy.clear()
+
+        threading.Thread(target=_worker, name="QuickFingerCameraReopen", daemon=True).start()
+        return True
+
+    def _poll_cam_reopen(current_cap, allow_assign: bool):
+        """非阻塞收取后台重连结果；不需要摄像头（如取消接管中）时立即释放多余句柄并推进退避。"""
+        try:
+            new_cap = cam_open_q.get_nowait()
+        except queue.Empty:
+            return current_cap
+        if new_cap is not None:
+            if allow_assign and current_cap is None:
+                current_cap = new_cap
+                print("CAMERA -> 后台线程已成功打开摄像头句柄，等待有效画面…", flush=True)
+            else:
+                try:
+                    new_cap.release()
+                except Exception:
+                    pass
+        elif current_cap is None and cam_guard is not None and allow_assign:
+            delay_s = cam_guard.on_attempt_failed(time.monotonic())
+            print(f"CAMERA -> 后台重连尝试未成功，{delay_s:.0f}s 后重试", flush=True)
+        return current_cap
+
+    def _camera_offline_tick() -> bool:
+        """摄像头掉线/重连期间的一帧：不推理、不触发手势，照常维护窗口与托盘响应。
+
+        返回 True 表示用户请求退出（q/Esc）或到达 --duration 时限，主循环应 break。
+        """
+        nonlocal preview_window_live, panel_window_live, mapping_window_live
+        nonlocal preview_icon_applied, panel_icon_applied, mapping_icon_applied
+        nonlocal preview_render_frames, panel_render_frames, mapping_render_frames
+        nonlocal needs_position, preview_pinned, panel_pinned, mapping_pinned
+        nonlocal panel_visible
+
+        lang = normalize_lang(settings.get("language"))
+        controller.last_landmarks = None
+        controller.camera_active = False
+        if show:
+            if preview_visible:
+                base = _make_paused_frame(last_frame_bgr)
+                pil_im = Image.fromarray(cv2.cvtColor(base, cv2.COLOR_BGR2RGB))
+                dr = ImageDraw.Draw(pil_im)
+                iw, ih = pil_im.size
+                f1, f2 = rs.font(rs.FONT_BOLD, 24), rs.font(rs.FONT_REG, 18)
+                t1, t2 = tr("摄像头连接中断", lang), tr("正在后台自动重连摄像头…", lang)
+                b1, b2 = dr.textbbox((0, 0), t1, font=f1), dr.textbbox((0, 0), t2, font=f2)
+                w1, w2 = b1[2] - b1[0], b2[2] - b2[0]
+                bw = max(w1, w2) + 56
+                bx0, by0 = (iw - bw) // 2, int(ih * 0.36)
+                dr.rounded_rectangle((bx0, by0, bx0 + bw, by0 + 88), radius=14,
+                                     fill=(22, 22, 22), outline=(100, 100, 100), width=2)
+                dr.text(((iw - w1) // 2 - b1[0], by0 + 14), t1, font=f1, fill=(238, 238, 238))
+                dr.text(((iw - w2) // 2 - b2[0], by0 + 50), t2, font=f2, fill=(186, 186, 186))
+                cam_view = cv2.cvtColor(np.array(pil_im), cv2.COLOR_RGB2BGR)
+                _show_preview_image(annotate_dynamic(
+                    cam_view, None, controller, frame_idx, fps_ema,
+                    0.0, False, show_guide=ui_state["guide"], lang=lang))
+                preview_window_live = True
+                preview_render_frames += 1
+                if not preview_icon_applied:
+                    preview_icon_applied = apply_window_icon(PREVIEW_TITLE, APP_ICON_PATH)
+            if panel is not None and panel_visible:
+                cv2.imshow(PANEL_TITLE, panel.render())
+                panel_window_live = True
+                panel_render_frames += 1
+                if not panel_icon_applied:
+                    panel_icon_applied = apply_window_icon(PANEL_TITLE, APP_ICON_PATH)
+            if mapping_panel is not None and mapping_visible:
+                cv2.imshow(MAPPING_TITLE, mapping_panel.render())
+                mapping_window_live = True
+                mapping_render_frames += 1
+                if not mapping_icon_applied:
+                    mapping_icon_applied = apply_window_icon(MAPPING_TITLE, APP_ICON_PATH)
+            active_windows = bool(preview_visible or (panel is not None and panel_visible)
+                                  or (mapping_panel is not None and mapping_visible))
+            key = 0xFF
+            if active_windows:
+                if needs_position:
+                    sw, sh = get_screen_size()
+                    pw = int(out_size[0]) if out_size else args.max_width
+                    _position_windows(preview_visible, panel is not None and panel_visible,
+                                      pw, sw, sh,
+                                      mapping_visible=bool(mapping_panel is not None and mapping_visible))
+                    needs_position = False
+                    preview_pinned = bool(preview_visible)
+                    panel_pinned = bool(panel is not None and panel_visible)
+                    mapping_pinned = bool(mapping_panel is not None and mapping_visible)
+                else:
+                    if preview_visible and not preview_pinned:
+                        _pin_preview_topmost()
+                        preview_pinned = True
+                    if panel is not None and panel_visible and not panel_pinned:
+                        _pin_window_topmost(PANEL_TITLE)
+                        panel_pinned = True
+                    if mapping_panel is not None and mapping_visible and not mapping_pinned:
+                        _pin_window_topmost(MAPPING_TITLE)
+                        mapping_pinned = True
+                key = cv2.waitKey(30) & 0xFF
+            else:
+                time.sleep(0.05)
+            if key in (ord("q"), 27):
+                return True
+            if key in (ord("h"), ord("H")) and preview_visible:
+                ui_state["guide"] = not ui_state["guide"]
+            if key in (ord("c"), ord("C")) and panel is not None:
+                panel_visible = not panel_visible
+                if panel_visible:
+                    try:
+                        panel.open_window()
+                        panel.render(force=True)
+                        panel_pinned = False
+                        panel_window_live = False
+                        panel_icon_applied = False
+                        needs_position = True
+                    except Exception:
+                        panel_visible = False
+                else:
+                    try:
+                        cv2.destroyWindow(PANEL_TITLE)
+                    except Exception:
+                        pass
+                    panel_pinned = False
+                    panel_window_live = False
+                    panel_icon_applied = False
+                if tray_state is not None:
+                    tray_state.set_panel_visible(panel_visible)
+        else:
+            time.sleep(0.05)
+        if is_camera and args.duration and (time.perf_counter() - start) >= args.duration:
+            return True
+        return False
+
+    boot_notified = False
     try:
         while True:
+            # 自更新健康检查回执：主循环真正跑起来后立刻回写一次性令牌，避免模态框挂起被误判为启动成功
+            if not boot_notified:
+                boot_notified = True
+                try:
+                    notify_update_boot_ok()
+                except Exception:
+                    pass
             # ---- 同步用户直接点窗口 X 关闭的状态 ----
             # 先检测窗口是否仍在，再决定本帧要不要渲染预览/面板；
             # 关闭后立即把 visible 置 False，后续帧不会继续绘制，也不会把窗口重新显示出来。
@@ -4250,7 +4574,60 @@ def run(args):
                 if updater is not None:
                     _usnap = updater.snapshot()
                     tray_state.set_update_info(tr_updater(_usnap.get("menu_label", "检查更新"), _lang),
-                                               bool(_usnap.get("busy", False)))
+                                               bool(_usnap.get("busy", False))
+                                               and _usnap.get("primary_action") != "cancel_download")
+                    # 常驻托盘定时复检（每 6 小时一次）
+                    if (not getattr(args, "no_update_check", False)
+                            and time.monotonic() - _last_auto_update_check >= AUTO_UPDATE_INTERVAL_S):
+                        _last_auto_update_check = time.monotonic()
+                        updater.start_check()
+                    # 更新状态变化时发送气泡通知（发现新版 / 下载完成 / 更新失败原因）
+                    if tray is not None and tray_started:
+                        _cur_st = _usnap.get("state")
+                        _sig = (_cur_st, _usnap.get("latest_version"), _usnap.get("error"))
+                        if _sig != _last_up_notify_sig:
+                            _prev_st = _last_up_state[0]
+                            _last_up_notify_sig = _sig
+                            _last_up_state[0] = _cur_st
+                            try:
+                                if _cur_st == "available" and _usnap.get("asset_url"):
+                                    _v = display_version(_usnap.get("latest_version") or "")
+                                    tray.notify(tr("QuickFinger 更新", _lang),
+                                                tr_updater(f"发现新版本 {_v} · 下载并安装", _lang))
+                                elif _cur_st == "ready" and _prev_st == "downloading":
+                                    _v = display_version(_usnap.get("latest_version") or "")
+                                    _done_txt = (f"更新包 {_v} 已下载，可安装并重启"
+                                                 if updater.can_self_update else
+                                                 f"更新包 {_v} 已下载（源码模式请使用发布版手动替换）")
+                                    tray.notify(tr("QuickFinger 更新", _lang),
+                                                tr_updater(_done_txt, _lang))
+                                elif _cur_st == "error" and (
+                                        _prev_st in (None, "downloading", "checking",
+                                                     "installing", "ready")):
+                                    _err_txt = str(_usnap.get("error") or _usnap.get("message") or "")
+                                    tray.notify(tr("QuickFinger 更新", _lang),
+                                                tr_updater(_err_txt, _lang), is_error=True)
+                            except Exception:
+                                pass
+
+            # 第二实例启动时请求打开设置面板（统一在主线程创建/显示 OpenCV 窗口）
+            if _show_requested.is_set():
+                _show_requested.clear()
+                if panel is not None and not panel_visible:
+                    panel_visible = True
+                    try:
+                        panel.open_window()
+                        panel.render(force=True)
+                        panel_pinned = False
+                        panel_window_live = False
+                        panel_icon_applied = False
+                        needs_position = True
+                    except Exception as exc:
+                        print("PANEL  -> 控制面板显示失败：", exc)
+                        panel_visible = False
+                        panel_window_live = False
+                    if tray_state is not None:
+                        tray_state.set_panel_visible(panel_visible)
 
             # ---- 托盘菜单动作（主线程统一开关窗口/退出） ----
             if tray is not None:
@@ -4339,6 +4716,8 @@ def run(args):
                             print("CONTROL-> 切换接管失败：", exc, flush=True)
                             continue
                         control_live = want_control
+                        if persist_takeover:
+                            save_takeover_enabled(runtime_state_path, control_live)
                         if not control_live:
                             # 取消接管：直接释放摄像头，主循环进入低占空比等待（不采集、不推理，省电省 CPU）
                             if is_camera and cap is not None:
@@ -4353,37 +4732,23 @@ def run(args):
                                     state.latest = None
                                 last_hand_wall = -1e9
                                 last_fallback_probe_wall = -1e9
+                                controller.last_landmarks = None
+                                controller.camera_active = False
+                                if cam_guard is not None:
+                                    cam_guard.reset()
                                 if paused_frame is None:
                                     paused_frame = _make_paused_frame(last_frame_bgr)
                                 print("CAMERA -> 已释放摄像头（取消接管期间不采集、不推理）", flush=True)
                         else:
-                            # 恢复接管：重新打开摄像头并清掉暂停期间残留的异步结果
+                            # 恢复接管：不在主线程同步打开摄像头（避免摄像头异常时卡死托盘与窗口）；
+                            # 交给主循环既有的后台非阻塞重连流水线立即打开，打不开按退避自动重试。
                             if is_camera and cap is None:
-                                new_cap = _open_camera()
-                                if new_cap is None:
-                                    # 摄像头打不开：回滚到取消接管状态，避免在无画面的情况下“假接管”
-                                    try:
-                                        controller.set_takeover(False, controller.clock)
-                                    except Exception:
-                                        pass
-                                    control_live = False
-                                    if panel is not None:
-                                        panel.control_enabled = False
-                                        panel._force_render = True
-                                    if tray_state is not None:
-                                        tray_state.set_control_enabled(False)
-                                    print("CAMERA -> 恢复接管失败：无法重新打开摄像头", flush=True)
-                                    continue
-                                cap = new_cap
-                                with state.cond:
-                                    state.results_by_ts.clear()
-                                    state.sent_at.clear()
-                                    state.latest = None
-                                last_wall = time.perf_counter()
-                                fps_ema = src_fps
-                                last_latency = 0.0
-                                paused_frame = None
-                                print("CAMERA -> 已重新打开摄像头，恢复采集与识别", flush=True)
+                                controller.last_landmarks = None
+                                controller.camera_active = False
+                                paused_frame = _make_paused_frame(last_frame_bgr)
+                                if cam_guard is not None:
+                                    cam_guard.mark_offline(time.monotonic(), delay_s=0.0)
+                                print("CAMERA -> 恢复接管，后台立即重新连接摄像头（不阻塞界面）", flush=True)
                         if panel is not None:
                             panel.control_enabled = control_live
                             panel._force_render = True
@@ -4397,9 +4762,30 @@ def run(args):
                         print("CONTROL-> " + (
                             "已取消接管（鼠标/键盘手势控制已暂停）" if not control_live
                             else "已恢复接管（手势控制已开启）"), flush=True)
+                    elif action == "toggle_autostart":
+                        _lang = normalize_lang(settings.get("language"))
+                        try:
+                            _cur_auto = autostart_mod.is_autostart_enabled()
+                            _ok_auto, _err_auto = autostart_mod.set_autostart(not _cur_auto)
+                            if _ok_auto:
+                                if tray is not None and tray_started:
+                                    tray.notify(tr("QuickFinger", _lang),
+                                                tr("已开启开机自启动" if not _cur_auto else "已关闭开机自启动", _lang))
+                                print("AUTOSTART-> " + ("已开启开机自启动" if not _cur_auto else "已关闭开机自启动"),
+                                      flush=True)
+                            else:
+                                if tray is not None and tray_started:
+                                    tray.notify(tr("QuickFinger", _lang),
+                                                tr("开机自启动设置失败，请检查权限", _lang), is_error=True)
+                                print("AUTOSTART-> 设置失败：" + str(_err_auto), flush=True)
+                        except Exception as exc:
+                            print("AUTOSTART-> 切换异常：", exc, flush=True)
                     elif action == "update_primary":
                         if updater is not None:
                             updater.primary_action()
+                if not tray.is_alive():
+                    # 托盘线程/图标异常消亡（含外部销毁隐藏窗口）：主程序同步退出，不留后台幽灵进程
+                    quit_now = True
                 if quit_now:
                     break
 
@@ -4410,6 +4796,9 @@ def run(args):
             # ---- 已取消接管（摄像头模式）：摄像头已释放，不采集、不推理，低占空比等待 ----
             # 只轮询托盘动作（上面已处理）与窗口事件；恢复接管时重新打开摄像头再回到正常循环。
             if is_camera and args.control and not control_live:
+                cap = _poll_cam_reopen(cap, allow_assign=False)
+                controller.last_landmarks = None
+                controller.camera_active = False
                 if show:
                     if preview_visible and paused_frame is not None:
                         _show_preview_image(annotate_dynamic(
@@ -4493,9 +4882,119 @@ def run(args):
                     break
                 continue
 
-            ok, frame = cap.read()
-            if not ok:
-                break
+            if is_camera:
+                now_cam = time.monotonic()
+                # 收取后台重连结果（非阻塞）；无句柄且退避到点时发起下一次后台重连
+                cap = _poll_cam_reopen(cap, allow_assign=True)
+                if cap is None and cam_guard.should_attempt(now_cam):
+                    _request_camera_reopen()
+                if cap is None:
+                    if not cam_offline_notified:
+                        cam_offline_notified = True
+                        if tray is not None and tray_started:
+                            try:
+                                _lang = normalize_lang(settings.get("language"))
+                                tray.notify(tr("摄像头连接中断", _lang),
+                                            tr("正在后台自动重连摄像头…", _lang), is_error=True)
+                            except Exception:
+                                pass
+                    if capsule is not None:
+                        try:
+                            capsule.hide()
+                        except Exception:
+                            pass
+                    if _camera_offline_tick():
+                        break
+                    continue
+
+                ok, frame = cap.read()
+                if not (ok and frame is not None):
+                    # 读帧失败：宽限期内继续等待（不闪退），连续超宽限判掉线并释放设备重连
+                    was_offline_before = bool(cam_guard.offline)
+                    st_cam = cam_guard.note_frame_fail(now_cam)
+                    controller.last_landmarks = None
+                    controller.camera_active = False
+                    if st_cam == "dropped":
+                        if was_offline_before:
+                            # 已在重连态中拿到的句柄仍读不出画面：按退避节奏重试，防高频开关句柄
+                            cam_guard.on_attempt_failed(now_cam)
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+                            cap = None
+                        with state.cond:
+                            state.results_by_ts.clear()
+                            state.sent_at.clear()
+                            state.latest = None
+                        last_hand_wall = -1e9
+                        last_fallback_probe_wall = -1e9
+                        paused_frame = _make_paused_frame(last_frame_bgr)
+                        if not cam_offline_notified:
+                            cam_offline_notified = True
+                            if tray is not None and tray_started:
+                                try:
+                                    _lang = normalize_lang(settings.get("language"))
+                                    tray.notify(tr("摄像头连接中断", _lang),
+                                                tr("正在后台自动重连摄像头…", _lang), is_error=True)
+                                except Exception:
+                                    pass
+                        if not was_offline_before:
+                            print("CAMERA -> 连续读取失败判定摄像头掉线，已释放设备并后台重连", flush=True)
+                        if capsule is not None:
+                            try:
+                                capsule.hide()
+                            except Exception:
+                                pass
+                        if _camera_offline_tick():
+                            break
+                    else:
+                        time.sleep(0.03)
+                    if is_camera and args.duration and (time.perf_counter() - start) >= args.duration:
+                        break
+                    continue
+
+                # 成功读到有效画面：若此前处于掉线状态则恢复并重置状态
+                if cam_guard.note_frame_ok(now_cam):
+                    with state.cond:
+                        state.results_by_ts.clear()
+                        state.sent_at.clear()
+                        state.latest = None
+                    latest_info = None
+                    paused_frame = None
+                    last_wall = time.perf_counter()
+                    fps_ema = src_fps
+                    last_hand_wall = -1e9
+                    last_fallback_probe_wall = -1e9
+                    try:
+                        sync_fn = getattr(backend, "sync_cursor", None)
+                        if callable(sync_fn):
+                            sync_fn()
+                        _bx, _by = getattr(backend, "x", None), getattr(backend, "y", None)
+                        if _bx is not None and _by is not None:
+                            controller.x, controller.y = float(_bx), float(_by)
+                        controller._pinch_smooth = None
+                        controller._pinch_applied = None
+                        controller.pinch_anchor = None
+                    except Exception:
+                        pass
+                    if cam_offline_notified and tray is not None and tray_started:
+                        try:
+                            _lang = normalize_lang(settings.get("language"))
+                            tray.notify(tr("摄像头已恢复", _lang),
+                                        tr("摄像头已重新连接，继续手势控制", _lang))
+                        except Exception:
+                            pass
+                    cam_offline_notified = False
+                    print("CAMERA -> 摄像头画面已恢复，继续手势控制", flush=True)
+                else:
+                    cam_offline_notified = False
+                controller.camera_active = True
+            else:
+                ok, frame = cap.read()
+                if not ok:
+                    break
             # 镜像画面：手向右移动 -> 指针向右移动；手向上移动 -> 上滑
             frame = cv2.flip(frame, 1)
             h0, w0 = frame.shape[:2]
@@ -4796,13 +5295,22 @@ def run(args):
             writer.release()
         if show:
             cv2.destroyAllWindows()
+        if inst_lock is not None:
+            try:
+                inst_lock.close()
+            except Exception:
+                pass
     t_loop1 = time.perf_counter()
 
     elapsed = time.perf_counter() - start
     t_transcode0 = time.perf_counter()
     if raw_path and os.path.exists(raw_path):
-        rs.transcode_h264(raw_path, save_path)
-        os.remove(raw_path)
+        try:
+            rs.transcode_h264(raw_path, save_path)
+            os.remove(raw_path)
+        except Exception as exc:
+            # 转码失败时保留已录制的 raw 文件，不影响主流程正常退出
+            print(f"VIDEO SAVE -> H.264 转码跳过（保留 {raw_path}）：{exc}", flush=True)
     t_transcode1 = time.perf_counter()
 
     lat = list(state.latencies)
@@ -4811,6 +5319,7 @@ def run(args):
     summary = {
         "mode": "LIVE_STREAM_DYNAMIC",
         "control": "ON" if args.control else "DRY_RUN",
+        "takeover_live": bool(control_live),
         "mediapipe": mp.__version__,
         "model": "gesture_recognizer.task",
         "source": src,
@@ -4910,7 +5419,15 @@ def build_arg_parser():
     p.add_argument("--no-tray", action="store_true",
                    help="不使用系统托盘（摄像头模式恢复启动即显示预览/面板的旧行为）")
     p.add_argument("--no-update-check", action="store_true",
-                   help="启动时不自动检查 GitHub 最新发布版本（设置面板/托盘仍可手动检查）")
+                   help="启动及驻留期间不自动检查最新发布版本（设置面板/托盘仍可手动检查）")
+    p.add_argument("--allow-multiple", action="store_true",
+                   help="允许同时运行多个实例（默认单实例，重复启动只唤起已有实例设置面板）")
+    p.add_argument("--startup", action="store_true",
+                   help="开机自启动入口：静默驻留系统托盘，不弹窗口（已在运行则直接退出，不弹面板）")
+    p.add_argument("--runtime-state", default=None,
+                   help="接管状态持久化文件路径（默认用户数据目录 runtime_state.json）")
+    p.add_argument("--custom-gestures", default=None,
+                   help="自定义手势模板文件路径（默认用户数据目录 custom_gestures.json）")
     p.add_argument("--save", default=None, help="保存标注后的视频路径")
     p.add_argument("--no-save", action="store_true")
     p.add_argument("--no-show", action="store_true", help="不显示任何窗口，也不启用系统托盘（离线测试/无界面模式）")

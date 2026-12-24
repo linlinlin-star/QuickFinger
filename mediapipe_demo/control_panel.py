@@ -824,7 +824,7 @@ class ControlPanel:
             try:
                 u = self.updater.snapshot()
                 upart = (u.get("state"), u.get("latest_version"), int(u.get("progress_pct", 0) or 0),
-                         u.get("message"), u.get("primary_label"), u.get("busy"))
+                         u.get("message"), u.get("primary_label"), u.get("busy"), u.get("error"))
             except Exception:
                 upart = None
         return (
@@ -943,7 +943,10 @@ class ControlPanel:
             msg_x = PAD_X + d.textbbox((0, 0), ulabel, font=uf)[2] + 12
         msg = ""
         if u is not None and u.get("state") not in (None, "idle"):
-            msg = str(u.get("message") or u.get("primary_label") or "")
+            if u.get("state") == "error" and u.get("error"):
+                msg = str(u.get("error"))
+            else:
+                msg = str(u.get("message") or u.get("primary_label") or "")
         if msg:
             msg = tr_updater(msg, lang)
             mf = self._font(12.5)

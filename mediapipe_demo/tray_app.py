@@ -14,6 +14,7 @@ import threading
 import time
 
 from i18n import normalize_lang, tr
+import autostart as autostart_mod
 
 if os.name == "nt":
     from ctypes import wintypes
@@ -33,6 +34,7 @@ WM_CONTEXTMENU = 0x007B
 WM_APP = 0x8000
 WM_TRAYICON = WM_APP + 1
 WM_TRAY_REFRESH = WM_APP + 2
+WM_HOTKEY = 0x0312
 
 NIM_ADD = 0
 NIM_MODIFY = 1
@@ -40,9 +42,14 @@ NIM_DELETE = 2
 NIF_MESSAGE = 0x0001
 NIF_ICON = 0x0002
 NIF_TIP = 0x0004
+NIF_INFO = 0x0010
+NIIF_INFO = 0x0001
+NIIF_WARNING = 0x0002
+NIIF_ERROR = 0x0003
 
 MF_STRING = 0x0000
 MF_GRAYED = 0x0001
+MF_CHECKED = 0x0008
 MF_SEPARATOR = 0x0800
 TPM_RETURNCMD = 0x0100
 TPM_RIGHTBUTTON = 0x0002
@@ -56,6 +63,15 @@ ID_QUIT = 1003
 ID_UPDATE = 1004
 ID_TOGGLE_CONTROL = 1005
 ID_TOGGLE_MAPPING = 1006
+ID_TOGGLE_AUTOSTART = 1007
+
+# 全局键盘急停：Ctrl+Alt+K 切换取消/恢复接管（MOD_NOREPEAT 防止长按连发反复切换）
+HOTKEY_ID_TOGGLE_CONTROL = 0x5146
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_K = 0x4B
+HOTKEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
 
 SM_CXSMICON = 49
 SM_CYSMICON = 50
@@ -193,6 +209,7 @@ def tray_menu_texts(lang: str, control_on: bool, toggleable: bool,
         "panel": tr("收起设置面板", lang) if panel_vis else tr("打开设置面板", lang),
         "preview": tr("收起实时预览", lang) if preview_vis else tr("打开实时预览", lang),
         "mapping": tr("收起映射窗口", lang) if mapping_vis else tr("修改映射…", lang),
+        "autostart": tr("开机自启动", lang),
         "quit": tr("退出 QuickFinger", lang),
         "tooltip": tr("QuickFinger 手势控制（右键菜单）", lang),
     }
@@ -217,9 +234,12 @@ class TrayApp:
 
     ICON_UID = 1
 
-    def __init__(self, state: TrayState, icon_path: str | None = None):
+    def __init__(self, state: TrayState, icon_path: str | None = None, enable_hotkey: bool = True):
         self.state = state
         self.icon_path = icon_path
+        self._enable_hotkey = bool(enable_hotkey)
+        self._hotkey_id = HOTKEY_ID_TOGGLE_CONTROL
+        self._hotkey_registered = False
         self._actions: queue.Queue[str] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -236,6 +256,7 @@ class TrayApp:
         self._kernel32 = None
         self._wndproc = None
         self._stopping = False
+        self._quit_queued = False
         self._last_left_click = 0.0
 
     # ------------------------------------------------------------------ 对外接口
@@ -285,6 +306,20 @@ class TrayApp:
                 self._user32.PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0)
             except Exception:
                 pass
+
+    def notify(self, title: str, message: str, is_error: bool = False) -> bool:
+        """在托盘图标旁弹出气泡通知（用于新版本提醒 / 下载完成 / 更新失败详情）。"""
+        if not (self._icon_added and self._hwnd and self._shell32 is not None):
+            return False
+        try:
+            nid = self._make_nid(self._hwnd, self._hicon)
+            nid.uFlags |= NIF_INFO
+            nid.szInfo = str(message or "")[:250]
+            nid.szInfoTitle = str(title or "QuickFinger")[:60]
+            nid.dwInfoFlags = NIIF_ERROR if is_error else NIIF_INFO
+            return bool(self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+        except Exception:
+            return False
 
     @property
     def error(self):
@@ -345,6 +380,10 @@ class TrayApp:
         u.SetForegroundWindow.restype = wintypes.BOOL
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostMessageW.restype = wintypes.BOOL
+        u.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        u.RegisterHotKey.restype = wintypes.BOOL
+        u.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.UnregisterHotKey.restype = wintypes.BOOL
 
         s.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW_TYPE)]
         s.Shell_NotifyIconW.restype = wintypes.BOOL
@@ -374,6 +413,14 @@ class TrayApp:
             if not hwnd:
                 raise OSError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
             self._hwnd = hwnd
+            if self._enable_hotkey:
+                try:
+                    self._hotkey_registered = bool(u.RegisterHotKey(
+                        hwnd, self._hotkey_id, HOTKEY_MODIFIERS, VK_K))
+                except Exception:
+                    self._hotkey_registered = False
+                if not self._hotkey_registered:
+                    print("TRAY -> Ctrl+Alt+K 已被其他程序占用或未注册，托盘照常运行", flush=True)
             self._hicon = self._load_icon()
             nid = self._make_nid(hwnd, self._hicon)
             if not self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
@@ -395,6 +442,12 @@ class TrayApp:
             self._cleanup()
 
     def _cleanup(self):
+        if self._hotkey_registered and self._user32 is not None and self._hwnd:
+            try:
+                self._user32.UnregisterHotKey(self._hwnd, self._hotkey_id)
+            except Exception:
+                pass
+        self._hotkey_registered = False
         self._icon_added = False
         if self._shell32 is not None and self._hwnd:
             try:
@@ -476,8 +529,25 @@ class TrayApp:
             self._actions.put("toggle_control")
         elif cmd == ID_TOGGLE_MAPPING:
             self._actions.put("toggle_mapping")
+        elif cmd == ID_TOGGLE_AUTOSTART:
+            self._actions.put("toggle_autostart")
         elif cmd == ID_QUIT:
             self._actions.put("quit")
+
+    @staticmethod
+    def _autostart_checked() -> bool:
+        try:
+            return bool(autostart_mod.is_autostart_enabled())
+        except Exception:
+            return False
+
+    def _dispatch_hotkey(self, hotkey_id: int) -> bool:
+        """WM_HOTKEY 分发：仅在真实接管模式下投递 toggle_control（模拟模式忽略）。"""
+        if int(hotkey_id) != self._hotkey_id:
+            return False
+        if self.state.can_toggle_control():
+            self._actions.put("toggle_control")
+        return True
 
     def _left_click_toggle(self):
         """托盘图标左键单击 = 打开/收起设置面板；短时间内去抖，避免双击触发两次。"""
@@ -507,6 +577,8 @@ class TrayApp:
             u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PANEL, texts["panel"])
             u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PREVIEW, texts["preview"])
             u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_MAPPING, texts["mapping"])
+            auto_flags = MF_STRING | (MF_CHECKED if self._autostart_checked() else 0)
+            u.AppendMenuW(menu, auto_flags, ID_TOGGLE_AUTOSTART, texts["autostart"])
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             update_flags = MF_STRING | (MF_GRAYED if update_busy else 0)
             u.AppendMenuW(menu, update_flags, ID_UPDATE, update_label)
@@ -539,8 +611,17 @@ class TrayApp:
             if msg == WM_TRAY_REFRESH:
                 self._apply_tip()
                 return 0
+            if msg == WM_HOTKEY:
+                if self._dispatch_hotkey(int(wparam)):
+                    return 0
             if msg == WM_CLOSE:
-                u.DestroyWindow(hwnd)
+                if self._stopping:
+                    u.DestroyWindow(hwnd)
+                elif not self._quit_queued:
+                    # 外部 WM_CLOSE（如安装程序 Restart Manager 请求关闭）：
+                    # 不能仅销毁托盘窗口留下主进程继续锁 exe；交给主循环走完整退出流程。
+                    self._quit_queued = True
+                    self._actions.put("quit")
                 return 0
             if msg == WM_DESTROY:
                 u.PostQuitMessage(0)

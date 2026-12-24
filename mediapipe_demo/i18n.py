@@ -159,6 +159,64 @@ EN = {
     "配置码校验失败": "Settings code checksum failed",
     "配置码版本不支持": "Unsupported settings code version",
     "当前设置未生成配置码": "No code generated yet",
+    # ---- 更新按钮与状态短标签 ----
+    "下载更新": "Download update",
+    "安装并重启": "Install & restart",
+    "重试下载": "Retry download",
+    "重试安装": "Retry install",
+    "取消下载": "Cancel download",
+    "打开下载目录": "Open download folder",
+    "重试安装更新": "Retry installing update",
+    "重试下载更新": "Retry downloading update",
+    "更新未完成 · 打开发布页": "Update incomplete · Open release page",
+    "更新包不存在": "Update package not found",
+    "程序目录不可写": "App folder is not writable",
+    "target dir missing": "App folder not found",
+    "找不到程序目录": "App folder not found",
+    "更新包文件已损坏": "Downloaded update file is corrupted",
+    "已取消下载": "Download canceled",
+    "下载失败": "Download failed",
+    "QuickFinger 更新": "QuickFinger Updates",
+    "更新包文件已损坏，请重新下载": "Downloaded update file is corrupted, please download again",
+    "上次更新新版本启动失败，已恢复原版本": "New version failed to start; previous version restored",
+    "上次更新无法启动新版本，已恢复原版本": "Could not launch new version; previous version restored",
+    "上次更新替换文件失败，已恢复原版本": "Could not replace app file; previous version restored",
+    "上次更新替换文件失败，原版本未受影响": "Could not replace app file (old version intact)",
+    "上次更新未完成，已恢复原版本": "Last update did not complete; previous version restored",
+    "上次自动更新未正常完成": "Last automatic update did not finish",
+    "上次自动更新未正常完成，如当前版本异常请打开发布页手动安装":
+        "Last automatic update did not finish · Open release page to install manually if needed",
+
+    # ---- 开机自启动 / 摄像头重连提示 / 自定义手势 ----
+    "开机自启动": "Launch at startup",
+    "已开启开机自启动": "Launch at startup turned on",
+    "已关闭开机自启动": "Launch at startup turned off",
+    "开机自启动设置失败，请检查权限": "Could not change launch at startup · Check permissions",
+    "摄像头连接中断": "Camera disconnected",
+    "正在后台自动重连摄像头…": "Reconnecting to the camera in the background…",
+    "摄像头已恢复": "Camera reconnected",
+    "摄像头已重新连接，继续手势控制": "Camera is back · Gesture control resumed",
+    "摄像头暂时打不开，正在后台自动重连…": "Camera unavailable · Reconnecting in the background…",
+    "摄像头暂停中，恢复接管后再录制": "Camera paused · Resume takeover to record",
+    "内置映射": "Built-in",
+    "自定义手势": "Custom gestures",
+    "比一下你的手型，执行专属动作": "Your hand shapes, your own actions",
+    "录完请松开手一次再使用 · 调节模式内不触发": "Release hand once after recording · Off in modes",
+    "+ 录制新手势": "+ Record new gesture",
+    "手势库已满（最多 6 个）": "Limit reached (max 6)",
+    "正在录制… 请保持手势不动": "Recording… Hold your hand still",
+    "未检测到手，请把手伸到摄像头前": "No hand detected · Show your hand",
+    "手在移动，请保持手型不动": "Hand moving · Keep your hand shape steady",
+    "还没有自定义手势": "No custom gestures yet",
+    "点上方按钮录一个：保持手型约半秒自动完成": "Click above to record · Hold steady for ~0.5s",
+    "当前命中": "Match",
+    "未命中": "None",
+    "点击上方按钮可取消": "Click the button above to cancel",
+    "重录": "Re-record",
+    "删除": "Delete",
+    "确认?": "Sure?",
+    "自定义手势只在接管开启且非音量/亮度/缩放模式时触发":
+        "Runs only during active takeover outside adjust modes",
 }
 
 # 英文里更短的动作名（给悬浮胶囊用，避免过长）：中文原文 -> 胶囊专用英文
@@ -198,10 +256,13 @@ def tr_capsule(text: str, lang: str = DEFAULT_LANG) -> str:
 _UPDATER_RULES = [
     (re.compile(r"^正在检查更新…$"), "Checking for updates…"),
     (re.compile(r"^正在检查…$"), "Checking…"),
+    (re.compile(r"^正在安装更新 (.+)，程序即将重启…$"), "Installing {0} · restarting now…"),
+    (re.compile(r"^正在安装更新 (.+)…$"), "Installing {0}…"),
     (re.compile(r"^正在下载更新 (.+)…$"), "Downloading {0}…"),
     (re.compile(r"^正在下载更新 (\d+%)$"), "Downloading update {0}"),
     (re.compile(r"^下载中 (\d+%)$"), "Downloading {0}"),
-    (re.compile(r"^正在安装更新 (.+)…$"), "Installing {0}…"),
+    (re.compile(r"^正在下载 (\d+)%（点击取消）$"), "Downloading {0}% (click to cancel)"),
+    (re.compile(r"^已取消下载 (.+)$"), "Download canceled ({0})"),
     (re.compile(r"^正在安装…$"), "Installing…"),
     (re.compile(r"^发现新版本 (.+) · 下载并安装$"), "New version {0} · Download & install"),
     (re.compile(r"^发现新版本 (.+) · 打开发布页$"), "New version {0} · Open release page"),
@@ -221,6 +282,36 @@ _UPDATER_RULES = [
     (re.compile(r"^找不到当前程序所在目录$"), "Cannot locate the app folder"),
     (re.compile(r"^程序目录不可写，无法自动更新，请打开发布页手动下载$"),
      "App folder is not writable · Open the release page to download manually"),
+    (re.compile(r"^更新包文件已损坏，请重新下载$"),
+     "Downloaded update file is corrupted, please download again"),
+    (re.compile(r"^下载内容不是有效的 Windows 程序（可能下载到了错误页面）$"),
+     "Downloaded file is not a valid Windows program (it may be a web page)"),
+    (re.compile(r"^更新包大小不一致（(\d+)/(\d+) 字节）$"), "Package size mismatch ({0}/{1} bytes)"),
+    (re.compile(r"^更新包 SHA-256 校验失败$"), "Update package SHA-256 checksum failed"),
+    (re.compile(r"^下载到的更新包为空$"), "Downloaded update package is empty"),
+    (re.compile(r"^下载超时，请检查网络后重试$"), "Download timed out. Check your network and retry"),
+    (re.compile(r"^无法创建临时目录：(.+)$"), "Cannot create temp folder: {0}"),
+    (re.compile(r"^网络或写入错误：(.+)$"), "Network or disk error: {0}"),
+    (re.compile(r"^HTTP (\d+)$"), "HTTP {0}"),
+    (re.compile(r"^GitHub API 请求次数受限，请稍后重试$"),
+     "GitHub API rate limit reached, please try again later"),
+    (re.compile(r"^GitHub 上暂无已发布的正式版本$"), "No stable release published on GitHub yet"),
+    (re.compile(r"^GitHub 上暂无已发布的版本$"), "No releases published on GitHub yet"),
+    (re.compile(r"^GitHub Release 数据解析失败$"), "Failed to parse GitHub release data"),
+    (re.compile(r"^GitHub Release 数据格式异常$"), "Unexpected GitHub release data"),
+    (re.compile(r"^Release 缺少版本标签$"), "Release is missing a version tag"),
+    (re.compile(r"^无法解析 Release 版本号：(.+)$"), "Cannot parse release version: {0}"),
+    (re.compile(r"^无法访问 GitHub Releases（HTTP (\d+)）$"), "Cannot access GitHub Releases (HTTP {0})"),
+    (re.compile(r"^无法连接 GitHub，请检查网络或代理$"), "Cannot reach GitHub. Check your network or proxy"),
+    (re.compile(r"^检查更新超时，请稍后重试$"), "Update check timed out, please try again later"),
+    (re.compile(r"^上次更新后新版本未能正常启动，已自动恢复原版本，请打开发布页手动安装$"),
+     "Last update failed to start and the previous version was restored · Open release page to install manually"),
+    (re.compile(r"^上次更新后无法启动新版本，已恢复原版本，请打开发布页手动安装$"),
+     "Last update could not launch the new version and was restored · Open release page to install manually"),
+    (re.compile(r"^上次更新替换文件失败，原版本未受影响，请打开发布页手动安装$"),
+     "Last update could not replace the app file (old version intact) · Open release page to install manually"),
+    (re.compile(r"^上次更新未能完成，原版本未受影响，请打开发布页手动安装$"),
+     "Last update did not finish (old version intact) · Open release page to install manually"),
     (re.compile(r"^GitCode 上暂无已发布的版本$"), "No releases published on GitCode yet"),
     (re.compile(r"^GitCode 与 GitHub 均暂无已发布的版本$"),
      "No releases published on GitCode or GitHub yet"),
@@ -241,8 +332,40 @@ _UPDATER_RULES = [
 ]
 
 
+def _clean_reason(text: str) -> str:
+    """翻译嵌套错误原因并兜底清理中文 Windows 系统错误片段（保证英文界面不出现中文混杂）。"""
+    s = tr_updater(text, "en")
+    if not re.search(r"[\u4e00-\u9fff]", s):
+        return s
+    phrases = [
+        ("另一个程序正在使用此文件，进程无法访问", "file is being used by another process"),
+        ("另一个程序正在使用", "file in use"),
+        ("系统找不到指定的文件", "file not found"),
+        ("系统找不到指定的路径", "path not found"),
+        ("拒绝访问", "access denied"),
+        ("权限不足", "permission denied"),
+        ("文件不存在", "file not found"),
+        ("目录不存在", "folder not found"),
+        ("连接中断", "connection reset"),
+        ("连接被重置", "connection reset"),
+        ("连接超时", "connection timed out"),
+        ("网络不可达", "network unreachable"),
+        ("磁盘空间不足", "disk full"),
+        ("空间不足", "insufficient disk space"),
+        ("文件已损坏", "file is corrupted"),
+        ("正在使用", "in use"),
+        ("无法连接", "connection failed"),
+        ("超时", "timed out"),
+    ]
+    for zh, en in phrases:
+        s = s.replace(zh, f" {en} ")
+    s = re.sub(r"[\u4e00-\u9fff]+", " ", s)
+    s = re.sub(r"\s{2,}", " ", s).strip(" ，。:：;；")
+    return s or "unknown error"
+
+
 def tr_updater(text: str, lang: str = DEFAULT_LANG) -> str:
-    """翻译更新模块的按钮 / 菜单 / 状态文案。"""
+    """翻译更新模块的按钮 / 菜单 / 状态文案（嵌套前缀错误会递归翻译内层原因）。"""
     if not is_en(lang):
         return text
     s = str(text or "")
@@ -251,16 +374,31 @@ def tr_updater(text: str, lang: str = DEFAULT_LANG) -> str:
     for rx, repl in _UPDATER_RULES:
         m = rx.match(s)
         if m:
-            return repl.format(*m.groups())
+            groups = list(m.groups())
+            if repl.startswith(("Update check failed: ", "Download failed: ",
+                                "Failed to launch updater: ", "Cannot create temp folder: ",
+                                "Network or disk error: ")):
+                if groups:
+                    groups[0] = _clean_reason(groups[0])
+            return repl.format(*groups)
     return s
 
 
 def tr_update_button(label: str, lang: str = DEFAULT_LANG) -> str:
-    """控制面板更新主按钮的短文案。"""
+    """控制面板更新主按钮的短文案（保证在固定宽度按钮内完整显示）。"""
     label = str(label or "")
     if is_en(lang):
-        return {"检查更新": "Check", "打开发布页": "Releases"}.get(label, tr_updater(label, lang))
-    return {"检查更新": "检查", "打开发布页": "发布页"}.get(label, label)
+        return {
+            "检查更新": "Check", "打开发布页": "Releases", "下载更新": "Download",
+            "安装并重启": "Install", "重试下载": "Retry", "重试安装": "Install",
+            "取消下载": "Cancel", "正在检查…": "Checking…", "正在安装…": "Installing…",
+            "打开下载目录": "Folder",
+        }.get(label, tr_updater(label, lang))
+    return {
+        "检查更新": "检查", "打开发布页": "发布页", "下载更新": "下载更新",
+        "安装并重启": "安装重启", "重试下载": "重试下载", "重试安装": "重试安装",
+        "取消下载": "取消下载", "正在检查…": "检查中…", "正在安装…": "安装中…",
+    }.get(label, label)
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +463,10 @@ _TOAST_RULES = [
     (re.compile(r"^已捏住 · 保持即调(.+)$"),
      lambda m: "Pinched · Hold to adjust " + _TOAST_ADJUST_LABELS.get(m.group(1), m.group(1))),
     (re.compile(r"^方向键 (.) · 食指指向$"), lambda m: "Arrow " + m.group(1) + " · Pointing"),
+    (re.compile(r"^(自定义 \d+|Custom \d+) · (左键单击|右键单击|左键双击|Enter 回车)$"),
+     lambda m: ("Custom " + re.search(r"\d+", m.group(1)).group(0)) + " · "
+               + {"左键单击": "Left click", "右键单击": "Right click",
+                  "左键双击": "Left double-click", "Enter 回车": "Enter"}[m.group(2)]),
 ]
 
 

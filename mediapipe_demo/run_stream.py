@@ -26,7 +26,6 @@ import time
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-import imageio_ffmpeg
 import mediapipe as mp
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
@@ -272,6 +271,9 @@ def annotate(frame: np.ndarray, info, frame_idx: int, fps_val: float,
 # ---------------------------------------------------------------------------
 
 def transcode_h264(raw_path: str, out_path: str):
+    # 懒加载：imageio_ffmpeg 自带多平台 ffmpeg 二进制（约 100MB），仅保存标注视频时才需要；
+    # 主程序仅用本模块的 StreamState / make_callback / 标注渲染，避免顶层导入把二进制包拖入打包产物。
+    import imageio_ffmpeg
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", raw_path,
            "-c:v", "libx264", "-preset", "medium", "-crf", "20",

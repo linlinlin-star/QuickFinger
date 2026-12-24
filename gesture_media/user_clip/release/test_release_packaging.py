@@ -158,6 +158,14 @@ def main():
           and wf.index("Apply curated release notes") < wf.index("Export release notes")
           and wf.index("Export release notes") < wf.index("Publish to GitCode Release"),
           f"len={len(wf)}")
+    wf_ci = os.path.join(REPO, ".github", "workflows", "ci-tests.yml")
+    ci_text = open(wf_ci, encoding="utf-8").read() if os.path.exists(wf_ci) else ""
+    check("P5", "Release 工作流先跑测试门禁再打包，tag 与 APP_VERSION 一致性校验，GitCode 同步真实 tag 引用",
+          all(k in wf for k in ("needs: test", "Run release gate tests",
+                                "Verify tag matches app version", "--sync-tag"))
+          and wf.index("Run release gate tests") < wf.index("Build executable")
+          and "branches: [main, debug]" in ci_text,
+          f"len={len(wf)}/{len(ci_text)}")
 
     print("\n===== 汇总 =====")
     print("FAILS:", "无（全部通过）" if not FAILS else FAILS)

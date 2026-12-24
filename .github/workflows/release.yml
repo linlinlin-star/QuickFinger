@@ -10,7 +10,59 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run release gate tests
+        run: |
+          $tests = @(
+            "gesture_media/user_clip/five_pinch/test_five_pinch.py",
+            "gesture_media/user_clip/hold_hotkeys/test_hold_hotkeys.py",
+            "gesture_media/user_clip/iloveyou_right_click/test_iloveyou_right_click.py",
+            "gesture_media/user_clip/victory_sensitivity/test_victory_sensitivity.py",
+            "gesture_media/user_clip/personal_adapt/test_personal_adapt.py",
+            "gesture_media/user_clip/capsule/test_capsule.py",
+            "gesture_media/user_clip/control_panel/test_control_panel.py",
+            "gesture_media/user_clip/update/test_update.py",
+            "gesture_media/user_clip/i18n/test_i18n.py",
+            "gesture_media/user_clip/mapping/test_mapping.py",
+            "gesture_media/user_clip/settings_code/test_settings_code.py",
+            "gesture_media/user_clip/gitcode_release/test_gitcode_release.py",
+            "gesture_media/user_clip/release/test_release_packaging.py",
+            "gesture_media/user_clip/custom_gestures/test_custom_gestures.py",
+            "gesture_media/user_clip/system_resilience/test_system_resilience.py"
+          )
+          $failed = @()
+          foreach ($t in $tests) {
+            Write-Host "::group::$t"
+            python $t
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($code -ne 0) { $failed += $t }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Error ("Tests failed: " + ($failed -join ", "))
+            exit 1
+          }
+
   build:
+    needs: test
     runs-on: windows-latest
     env:
       ASSET_NAME: quickefiger-windows.exe
@@ -28,6 +80,12 @@ jobs:
         run: |
           python -m pip install -r requirements.txt
           python -m pip install --quiet pyinstaller
+
+      - name: Verify tag matches app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          python -c "import sys; sys.path.insert(0, 'mediapipe_demo'); import version; expected = 'v' + version.APP_VERSION.lstrip('vV'); tag = '${{ github.ref_name }}'; print(f'tag={tag} expected={expected}'); sys.exit(0 if tag == expected else 1)"
 
       - name: Build executable
         run: python mediapipe_demo/build_release.py
@@ -72,6 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -132,4 +192,5 @@ jobs:
             --title "$TAG" \
             --body-file release_notes.md \
             --ref "$COMMIT_SHA" \
+            --sync-tag \
             --files release/quickefiger-windows.exe release/QuickFinger-Setup-*.exe

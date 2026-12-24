@@ -8,7 +8,7 @@ G4 已有附件但接口未返回附件 id：跳过重传，内容一致时校�
 G5 已有附件但内容与本地不一致且无法删除：报错并提示手动删除
 G6 匿名下载内容被破坏（哈希不一致）→ 发布校验失败
 G7 GitCode 上 tag 已存在时不再重复创建 tag
-G8 创建 tag 全部失败（镜像未同步提交）→ 明确报错且不创建 Release
+G8 显式 ref 建 tag 失败不回退 main（防标签指错提交）/ ref=None 才用 main / 已有 tag 指向不符报错 / --sync-tag
 G9 缺少令牌 / 缺文件 / 空文件 / 缺少 quickefiger-windows.exe → 明确报错
 G10 与客户端更新器联通：updater.parse_gitcode_releases 解析发布结果并下载到同一份 exe
 G11 --verify-only：匿名校验通过；缺 Release / 预发布 / 非 exe 内容 / 哈希不一致 → 报错
@@ -71,6 +71,7 @@ class FakeState:
         self.next_upload = 1
         self.next_asset_id = 1
         self.tag_failing_refs = set()
+        self.last_tag_refs = None
         self.strip_asset_ids = False
         self.corrupt_names = set()
         self.counts = {"create_tag": 0, "create_release": 0, "patch": 0, "delete": 0, "upload": 0}
@@ -210,6 +211,7 @@ class FakeHandler(BaseHTTPRequestHandler):
         st = self.state
         st.counts["create_tag"] += 1
         refs = str(body.get("refs") or "")
+        st.last_tag_refs = refs
         tag = str(body.get("tag_name") or "")
         if not tag or not refs:
             self._err(400, "参数 tag_name / refs 不能为空")
@@ -511,14 +513,52 @@ def main():
                   res["tag_created"] is False and srv.state.counts["create_tag"] == 0
                   and "v0.0.4" in srv.state.releases)
 
-        # ---------- G8 建 tag 失败 ----------
-        print("== G8 建 tag 全部失败（镜像未同步提交）==")
+        # ---------- G8 建 tag 失败 / 防 tag 指向错误源码 / --sync-tag ----------
+        print("== G8 建 tag 失败防回退 main / 已有 tag 指向校验 / --sync-tag ==")
         with FakeServer() as srv, tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
-            srv.state.tag_failing_refs = {GOOD_SHA, "main"}
+            # 只让显式传入的 GOOD_SHA 建 tag 失败，main 是可用的：新逻辑绝不能悄悄回退 main
+            srv.state.tag_failing_refs = {GOOD_SHA}
             make_files(tmp)
             ok, msg = expect_error(lambda: call_publish(srv, tmp), "创建标签", "镜像")
-            check("G8a", "创建 tag 失败时明确报错，且不创建 Release",
-                  ok and "v0.0.4" not in srv.state.releases and srv.state.counts["create_tag"] == 2, msg[:90])
+            check("G8a", "显式 ref 建 tag 失败时不回退 main，报错且不创建 Release",
+                  ok and "v0.0.4" not in srv.state.releases and "v0.0.4" not in srv.state.tags
+                  and srv.state.counts["create_tag"] == 1, msg[:90])
+
+            # 未显式指定 ref 时才允许使用默认分支 main 建 tag
+            srv.state.tag_failing_refs = set()
+            res = call_publish(srv, tmp, ref=None)
+            check("G8b", "未指定 ref 时默认在 main 上创建 tag",
+                  res["tag_created"] is True and srv.state.last_tag_refs == "main")
+
+        with FakeServer() as srv, tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+            make_files(tmp)
+            # 已有同名 tag 指向另一个提交：拒绝把新二进制挂到旧源码标签下
+            srv.state.tags["v0.0.4"] = {"name": "v0.0.4", "message": "wrong",
+                                        "commit": {"sha": "c" * 40}, "tagger": None}
+            ok, msg = expect_error(lambda: call_publish(srv, tmp), "不一致")
+            check("G8c", "同名 tag 已存在但 commit 与 ref 不一致时报错，不创建 Release",
+                  ok and "v0.0.4" not in srv.state.releases, msg[:90])
+
+        with FakeServer() as srv, tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+            make_files(tmp)
+            push_calls = []
+            orig_push = pub.sync_tag_ref
+
+            def fake_push(owner, repo, tag, token, ref=None, git_username="oauth2", cwd=None):
+                push_calls.append((tag, ref))
+                srv.state.tags[tag] = {"name": tag, "message": tag,
+                                       "commit": {"sha": ref}, "tagger": None}
+                return True, "ok"
+
+            pub.sync_tag_ref = fake_push
+            try:
+                res = call_publish(srv, tmp, sync_tag=True)
+            finally:
+                pub.sync_tag_ref = orig_push
+            check("G8d", "--sync-tag 在 GitCode 缺 tag 时先推送真实 tag 引用再建 Release",
+                  res["tag_created"] is False and push_calls == [("v0.0.4", GOOD_SHA)]
+                  and srv.state.tags["v0.0.4"]["commit"]["sha"] == GOOD_SHA
+                  and "v0.0.4" in srv.state.releases, f"push_calls={push_calls}")
 
         # ---------- G9 入参/令牌校验 ----------
         print("== G9 缺少令牌 / 缺文件 / 空文件 / 缺少必需附件 ==")

@@ -51,6 +51,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     gitcode_delay = 0.0
     latest_delay = 0.0
     requests = []
+    path_overrides = {}      # path -> (status, bytes)，按精确路径覆盖响应
+    path_hits = {}           # path -> count
 
     def log_message(self, fmt, *args):
         return
@@ -58,6 +60,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         cls = self.__class__
         cls.requests.append(self.path)
+        cls.path_hits[self.path] = cls.path_hits.get(self.path, 0) + 1
+        if self.path in cls.path_overrides:
+            code, data = cls.path_overrides[self.path]
+            self.send_response(code)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except Exception:
+                pass
+            return
         if self.path.startswith("/gitcode/releases"):
             if cls.gitcode_delay:
                 time.sleep(cls.gitcode_delay)
@@ -174,9 +188,10 @@ def main():
               f"{v_tag}/{v_branch}")
         script = up.build_install_script()
         script.encode("ascii")
-        check("T1f", "安装脚本包含等待/替换/重启与参数保留",
+        check("T1f", "安装脚本包含等待/替换/重启、参数保留与 PyInstaller 环境清理",
               all(k in script for k in ("Get-Process", "File]::Replace", "Start-Target",
-                                        "QF_UPDATE_ARGS", "Start-Sleep", "[NullString]::Value")),
+                                        "QF_UPDATE_ARGS", "Start-Sleep", "[NullString]::Value",
+                                        "_PYI_", "Remove-Item", "start failed")),
               f"len={len(script)}")
         meipass = os.path.join(tmp, "meipass")
         os.makedirs(meipass, exist_ok=True)
@@ -221,7 +236,12 @@ def main():
                     "QF_UPDATE_PID": "999999",
                     "QF_UPDATE_WORKDIR": tdir,
                     "QF_UPDATE_LOG": log_path,
-                    "QF_UPDATE_ARGS": "/c exit 0",
+                    "QF_UPDATE_ARGS": "/c set > envdump.txt",
+                    # Simulate PyInstaller runtime variables inherited from the old process
+                    "_PYI_ARCHIVE_FILE": target_exe,
+                    "_PYI_APPLICATION_HOME_DIR": os.path.join(tmp, "_MEI00085c82"),
+                    "_PYI_PARENT_PROCESS_LEVEL": "1",
+                    "_MEIPASS": os.path.join(tmp, "_MEI00085c82"),
                 })
                 r = subprocess.run(
                     ["powershell.exe", "-NoProfile", "-NonInteractive",
@@ -234,11 +254,71 @@ def main():
                 replaced_ok = (os.path.isfile(target_exe)
                                and hashlib.sha256(open(target_exe, "rb").read()).hexdigest()
                                == hashlib.sha256(open(cmd_exe, "rb").read()).hexdigest())
-                check("T1h", "安装脚本在 Windows PowerShell 中实际替换成功（NullString 修复）",
-                      r.returncode == 0 and "replace ok" in log_text and replaced_ok,
-                      f"rc={r.returncode} log={log_text.strip()}")
+                env_dump_path = os.path.join(tdir, "envdump.txt")
+                for _ in range(50):
+                    if os.path.exists(env_dump_path):
+                        break
+                    time.sleep(0.1)
+                env_dump = (open(env_dump_path, "rb").read().decode("mbcs", errors="ignore")
+                            if os.path.exists(env_dump_path) else "")
+                env_clean = ("_pyi_" not in env_dump.lower()
+                             and "_meipass" not in env_dump.lower())
+                check("T1h", "安装脚本实际替换成功并清理启动目标的 PyInstaller 环境变量",
+                      r.returncode == 0 and "replace ok" in log_text and replaced_ok
+                      and "start ok" in log_text and env_clean,
+                      f"rc={r.returncode} log={log_text.strip()} env_clean={env_clean}")
             else:
                 check("T1h", "安装脚本实际替换测试跳过（缺系统 exe）", True)
+
+            # T1i: 传给更新 PowerShell 的环境本身也要清理 PyInstaller 变量
+            tdir2 = os.path.join(tmp, "upd_env_target")
+            os.makedirs(tdir2, exist_ok=True)
+            target2 = os.path.join(tdir2, "QuickFinger.exe")
+            with open(target2, "wb") as f:
+                f.write(b"MZold")
+            asset2 = os.path.join(tmp, "upd_env_cache", "quickefiger-windows.exe")
+            os.makedirs(os.path.dirname(asset2), exist_ok=True)
+            with open(asset2, "wb") as f:
+                f.write(b"MZnew")
+            mgr = up.UpdateManager(
+                current_version="1.0.0", frozen=True,
+                temp_dir=os.path.join(tmp, "upd_env_tmp"),
+                target_exe=target2, target_pid=12345, restart_args=["--no-show"])
+            mgr._state.update(state="ready", asset_path=asset2, latest_version="1.0.1")
+            stale = {
+                "_PYI_ARCHIVE_FILE": target2,
+                "_PYI_APPLICATION_HOME_DIR": os.path.join(tmp, "_MEI00085c82"),
+                "_PYI_PARENT_PROCESS_LEVEL": "1",
+                "_MEIPASS": os.path.join(tmp, "_MEI00085c82"),
+            }
+            old_vals = {k: os.environ.get(k) for k in stale}
+            os.environ.update(stale)
+            captured = {}
+            orig_popen = up.subprocess.Popen
+
+            def fake_popen(args, **kwargs):
+                captured["args"] = list(args)
+                captured["env"] = dict(kwargs.get("env") or {})
+                return object()
+
+            up.subprocess.Popen = fake_popen
+            try:
+                started = mgr.install_and_restart()
+            finally:
+                up.subprocess.Popen = orig_popen
+                for k, v in old_vals.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            penv = captured.get("env") or {}
+            leftover = sorted(k for k in penv
+                              if k.upper().startswith("_PYI_")
+                              or k.upper() in ("_MEIPASS", "_MEIPASS2"))
+            check("T1i", "安装重启传给 PowerShell 的环境已清理 PyInstaller 变量",
+                  started and "QF_UPDATE_TARGET" in penv and not leftover
+                  and captured.get("args", ["?"])[0].lower().startswith("powershell"),
+                  f"started={started} leftover={leftover}")
 
         print("== T2 GitHub Release 解析 ==")
         payload = {
@@ -268,10 +348,42 @@ def main():
               and rel.asset_digest == "sha256:" + "a" * 64,
               f"{rel.asset_name} {rel.asset_digest}")
         only_exe = dict(payload, assets=[
-            {"name": "other-tool.exe", "browser_download_url": "https://example.com/other.exe"}])
+            {"name": "other-tool.exe", "browser_download_url": "https://example.com/other.exe"},
+            {"name": "QuickFinger-Setup-v1.2.0.exe",
+             "browser_download_url": "https://example.com/QuickFinger-Setup-v1.2.0.exe"}])
         rel2 = up.parse_release(only_exe)
-        check("T2c", "无首选名时回退到其他 exe 资产",
-              rel2.asset_name == "other-tool.exe")
+        check("T2c", "无精确便携包时不回退到其他 exe 或安装包（防止下成安装向导）",
+              rel2.asset_name is None and rel2.asset_url is None)
+        gc_prerelease = up.parse_gitcode_releases([
+            {"tag_name": "v9.9.9-rc.1", "name": "rc", "release_status": "none", "assets": []},
+            {"tag_name": "v1.0.0-alpha", "name": "a", "assets": []},
+            {"tag_name": "v0.9.8", "name": "正式版", "release_status": "none",
+             "assets": [
+                 {"name": "quickefiger-windows.exe", "type": "source",
+                  "browser_download_url": "https://gitcode.com/o/r/archive/v0.9.8.exe"},
+                 {"name": "quickefiger-windows.exe", "type": "attach",
+                  "browser_download_url": "https://gitcode.com/api/v5/repos/o/r/releases/1/attach_files/9/download",
+                  "size": 100, "sha256": "b" * 64},
+             ]},
+        ])
+        atom_pre = (b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">'
+                    b'<entry><title>v2.0.0-rc.1</title>'
+                    b'<link rel="alternate" href="https://github.com/o/r/releases/tag/v2.0.0-rc.1"/></entry>'
+                    b'<entry><title>v1.9.5</title>'
+                    b'<link rel="alternate" href="https://github.com/o/r/releases/tag/v1.9.5"/></entry>'
+                    b'</feed>')
+        atom_pre_rel = up.parse_atom_release(atom_pre)
+        bad_proto = up.parse_release({
+            "tag_name": "v3.0.0",
+            "assets": [{"name": "quickefiger-windows.exe",
+                        "browser_download_url": "file:///C:/evil.exe"}]})
+        check("T2g", "预发布后缀 tag 过滤（兼容 release_status='none'）、排除 type=source 与非 http(s) URL",
+              gc_prerelease.version == "0.9.8" and gc_prerelease.asset_size == 100
+              and gc_prerelease.asset_digest == "b" * 64
+              and atom_pre_rel.version == "1.9.5"
+              and bad_proto.asset_url is None
+              and up.is_prerelease_tag("v1.0.3-rc.1") and not up.is_prerelease_tag("v1.0.3"),
+              f"{gc_prerelease.version} {atom_pre_rel.version}")
         no_asset = dict(payload, assets=[])
         rel3 = up.parse_release(no_asset)
         check("T2d", "无 exe 资产时 asset_url 为空",
@@ -853,6 +965,409 @@ def main():
                 os.environ[up.UPDATE_SOURCE_ENV] = old_env_src
             else:
                 os.environ.pop(up.UPDATE_SOURCE_ENV, None)
+
+        print("== T7 更新链路加固回归（精确附件之外的新防护）==")
+        _Handler.path_overrides = {}
+        _Handler.path_hits = {}
+        _Handler.download_status = 200
+        _Handler.latest_status = 200
+        _Handler.rate_limited = False
+        _Handler.asset_bytes = asset_exe
+        _Handler.gitcode_status = 200
+
+        # T7a MZ 文件头校验（服务端返回 HTML 登录页但 SHA 与之匹配时仍拒绝）+ 严格摘要解析
+        bad_html = b"<html><body>Please sign in</body></html>" * 30
+        _Handler.asset_bytes = bad_html
+        set_release("v0.34.0", [win_asset(bad_html)])
+        mgr.check()
+        mgr.start_download()
+        snap_mz = mgr.wait(5.0)
+        part_files_mz = []
+        for r_, _d, fs in os.walk(os.path.join(tmp, "updates", "0.34.0")):
+            part_files_mz.extend(os.path.join(r_, n) for n in fs if n.endswith(".part"))
+        _Handler.asset_bytes = asset_exe
+        check("T7a", "下载到非 MZ 内容（HTML 页面等）即使摘要相符也拒绝、不进入 ready 且清理 .part",
+              snap_mz["state"] == "error" and "Windows" in (snap_mz.get("error") or "")
+              and snap_mz["primary_action"] == "check" and not part_files_mz
+              and not up.UpdateManager._digest_matches("md5:1234", "0" * 64)
+              and not up.UpdateManager._digest_matches("sha256:1234", "1" * 64)
+              and up.UpdateManager._digest_matches("sha256:" + "A" * 64, "a" * 64)
+              and up.UpdateManager._digest_matches(None, "a" * 64),
+              f"{snap_mz['state']} {snap_mz.get('error')}")
+
+        # T7b 默认源模式：首选镜像下载失败 -> 自动从另一镜像取同版本包，并始终用主源 SHA-256 校验
+        old_api2, old_atom2, old_gc2 = up.GITHUB_API_URL, up.GITHUB_ATOM_URL, up.GITCODE_API_URL
+        old_env_api2 = os.environ.pop(up.UPDATE_API_ENV, None)
+        try:
+            up.GITHUB_API_URL = f"{base}/releases/latest"
+            up.GITHUB_ATOM_URL = f"{base}/releases.atom"
+            up.GITCODE_API_URL = f"{base}/gitcode/releases"
+            gh_broken_url = f"{base}/download/gh_broken.exe"
+            gc_good_url = f"{base}/download/gc_mirror_good.exe"
+            gc_evil_url = f"{base}/download/gc_mirror_evil.exe"
+            _Handler.path_overrides = {
+                "/download/gh_broken.exe": (500, b"upstream error"),
+                "/download/gc_mirror_good.exe": (200, asset_exe),
+                "/download/gc_mirror_evil.exe": (200, b"MZ" + b"E" * (len(asset_exe) - 2)),
+            }
+            set_release("v0.38.0", [dict(win_asset(asset_exe), browser_download_url=gh_broken_url)])
+            _Handler.gitcode_payload = [{
+                "tag_name": "v0.38.0", "name": "QuickFinger v0.38.0", "body": "mirror",
+                "prerelease": False, "release_status": "published",
+                "created_at": "2026-12-24T10:00:00+08:00",
+                "assets": [{"name": "quickefiger-windows.exe", "type": "attach",
+                            "browser_download_url": gc_good_url,
+                            "size": len(asset_exe), "sha256": hashlib.sha256(asset_exe).hexdigest()}],
+            }]
+            m_fb = up.UpdateManager(api_url=None, source="github", timeout=3.0,
+                                    current_version="0.1.0", frozen=False,
+                                    temp_dir=os.path.join(tmp, "updates_fb_ok"),
+                                    opener=opener, open_url=[])
+            m_fb.check()
+            m_fb.start_download()
+            s_fb = m_fb.wait(10.0)
+            fb_ok = (s_fb["state"] == "ready" and s_fb.get("asset_path")
+                     and open(s_fb["asset_path"], "rb").read() == asset_exe
+                     and _Handler.path_hits.get("/download/gh_broken.exe", 0) >= 1
+                     and _Handler.path_hits.get("/download/gc_mirror_good.exe", 0) >= 1)
+            check("T7b", "主源下载 HTTP 500 时自动切换另一镜像同版本包并校验通过",
+                  fb_ok, f"{s_fb['state']} hits={_Handler.path_hits}")
+
+            # T7b2 跨源回落时镜像字节与主源 SHA-256 不一致必须拒绝（防镜像被篡改投毒）
+            _Handler.gitcode_payload[0]["assets"][0]["browser_download_url"] = gc_evil_url
+            _Handler.gitcode_payload[0]["assets"][0].pop("sha256", None)  # 备选源不给摘要也要按主源摘要核验
+            m_fb_evil = up.UpdateManager(api_url=None, source="github", timeout=3.0,
+                                         current_version="0.1.0", frozen=False,
+                                         temp_dir=os.path.join(tmp, "updates_fb_evil"),
+                                         opener=opener, open_url=[])
+            m_fb_evil.check()
+            m_fb_evil.start_download()
+            s_fb_evil = m_fb_evil.wait(10.0)
+            evil_parts = []
+            for r_, _d, fs in os.walk(os.path.join(tmp, "updates_fb_evil")):
+                evil_parts.extend(n for n in fs if n.endswith(".part"))
+            check("T7b2", "跨源回落包哈希与主源 SHA-256 不一致时拒绝且不残留 .part",
+                  s_fb_evil["state"] == "error" and "SHA-256" in (s_fb_evil.get("error") or "")
+                  and not evil_parts and s_fb_evil.get("asset_path") is None,
+                  f"{s_fb_evil['state']} {s_fb_evil.get('error')}")
+        finally:
+            up.GITHUB_API_URL, up.GITHUB_ATOM_URL, up.GITCODE_API_URL = old_api2, old_atom2, old_gc2
+            if old_env_api2 is not None:
+                os.environ[up.UPDATE_API_ENV] = old_env_api2
+            _Handler.path_overrides = {}
+        _Handler.path_hits = {}
+        _Handler.asset_bytes = asset_exe
+
+        # T7c 下载可取消：下载中主按钮为取消下载，取消后回 available、关闭连接且不残留 .part
+        big_data = b"MZ" + b"q" * (3 * 1024 * 1024)
+
+        class _SlowResp:
+            def __init__(self, data):
+                self._data = data
+                self._pos = 0
+                self.closed_flag = False
+                self.headers = {"Content-Length": str(len(data))}
+
+            def read(self, n=-1):
+                if self.closed_flag:
+                    raise OSError("closed by user")
+                time.sleep(0.015)
+                if self._pos >= len(self._data):
+                    return b""
+                cnt = 65536 if n is None or n < 0 else min(n, 65536)
+                out = self._data[self._pos:self._pos + cnt]
+                self._pos += len(out)
+                return out
+
+            def close(self):
+                self.closed_flag = True
+
+        class _CancelOpener:
+            def __init__(self, inner, marker, data):
+                self.inner = inner
+                self.marker = marker
+                self.data = data
+                self.resp = None
+
+            def open(self, req, timeout=None):
+                u = req.get_full_url() if hasattr(req, "get_full_url") else str(req)
+                if self.marker in u:
+                    self.resp = _SlowResp(self.data)
+                    return self.resp
+                return self.inner.open(req, timeout=timeout)
+
+        slow_url = f"{base}/download/slow_cancel_pkg.exe"
+        c_op = _CancelOpener(opener, "slow_cancel_pkg.exe", big_data)
+        cancel_asset = {"name": "quickefiger-windows.exe", "browser_download_url": slow_url,
+                        "size": len(big_data),
+                        "digest": "sha256:" + hashlib.sha256(big_data).hexdigest()}
+        m_cancel = up.UpdateManager(api_url=f"{base}/releases/latest", timeout=3.0,
+                                    current_version="0.1.0", frozen=False,
+                                    temp_dir=os.path.join(tmp, "updates_cancel"),
+                                    opener=c_op, open_url=[])
+        set_release("v0.39.0", [cancel_asset])
+        m_cancel.check()
+        m_cancel.start_download()
+        t_wait = time.monotonic()
+        while time.monotonic() - t_wait < 3.0:
+            if (m_cancel.snapshot().get("downloaded") or 0) > 0:
+                break
+            time.sleep(0.02)
+        s_mid = m_cancel.snapshot()
+        cancel_act_ok = m_cancel.primary_action()
+        s_after = m_cancel.wait(5.0)
+        cancel_parts = []
+        for r_, _d, fs in os.walk(os.path.join(tmp, "updates_cancel")):
+            cancel_parts.extend(n for n in fs if n.endswith(".part"))
+        check("T7c", "下载中支持取消（关闭流、回到可重新下载状态、不残留 .part）",
+              s_mid["primary_action"] == "cancel_download" and s_mid["primary_label"] == "取消下载"
+              and cancel_act_ok and s_after["state"] == "available"
+              and s_after["primary_action"] == "download" and "已取消下载" in s_after["message"]
+              and (c_op.resp.closed_flag if c_op.resp else False) and not cancel_parts,
+              f"mid={s_mid.get('state')} after={s_after['state']} parts={len(cancel_parts)}")
+
+        # T7d 同版本已下载缓存（SHA-256 + 大小 + MZ 全通过）直接复用不重复下载；被篡改的缓存不复用
+        cache_dir = os.path.join(tmp, "updates_cache")
+        m_c1 = up.UpdateManager(api_url=f"{base}/releases/latest", timeout=3.0,
+                                current_version="0.1.0", frozen=False, temp_dir=cache_dir,
+                                opener=opener, open_url=[])
+        set_release("v0.40.0", [win_asset(asset_exe)])
+        m_c1.check()
+        m_c1.start_download()
+        s_c1 = m_c1.wait(5.0)
+        dl_before = sum(v for k, v in _Handler.path_hits.items() if k.startswith("/download/"))
+        _Handler.download_status = 500   # 若真的重下必失败；命中缓存则应直接 ready
+        m_c2 = up.UpdateManager(api_url=f"{base}/releases/latest", timeout=3.0,
+                                current_version="0.1.0", frozen=False, temp_dir=cache_dir,
+                                opener=opener, open_url=[])
+        s_c2 = m_c2.check()
+        dl_after = sum(v for k, v in _Handler.path_hits.items() if k.startswith("/download/"))
+        # 篡改缓存包内容后再次检查 -> 不复用缓存，回到 available
+        cpath = s_c2.get("asset_path") or ""
+        if cpath and os.path.isfile(cpath):
+            with open(cpath, "r+b") as f:
+                f.seek(8)
+                f.write(b"TAMPER")
+        m_c3 = up.UpdateManager(api_url=f"{base}/releases/latest", timeout=3.0,
+                                current_version="0.1.0", frozen=False, temp_dir=cache_dir,
+                                opener=opener, open_url=[])
+        s_c3 = m_c3.check()
+        _Handler.download_status = 200
+        check("T7d", "SHA-256 校验通过的已下载缓存直接复用；篡改后的缓存被拒绝并回退为待下载",
+              s_c1["state"] == "ready" and s_c2["state"] == "ready"
+              and s_c2["asset_path"] == s_c1["asset_path"] and dl_before == dl_after
+              and s_c3["state"] == "available",
+              f"c1={s_c1['state']} c2={s_c2['state']} dl {dl_before}->{dl_after} c3={s_c3['state']}")
+
+        # T7e 代理变更后 opener 自动刷新（不再永久持有进程启动时的旧代理单例）
+        orig_dp = up._default_proxies
+        try:
+            cur_proxy = {"http": "http://127.0.0.1:17891"}
+            up._default_proxies = lambda: dict(cur_proxy)
+            o1 = up._get_default_opener()
+            o1b = up._get_default_opener()
+            cur_proxy["http"] = "http://127.0.0.1:17892"
+            o2 = up._get_default_opener()
+            proxy_refresh_ok = (o1 is o1b) and (o2 is not o1)
+        finally:
+            up._default_proxies = orig_dp
+        check("T7e", "系统/环境代理变化后自动新建 opener（同代理复用）", proxy_refresh_ok)
+
+        # T7f 单实例互斥锁：第二实例拿不到锁、能唤起首实例回调、首实例释放后可重新获取
+        from instance_lock import SingleInstanceLock
+        base_id = f"{os.getpid()}_{int(time.time() * 1000)}"
+        m_name = rf"Local\QFTestMutex_{base_id}"
+        e_name = rf"Local\QFTestEvent_{base_id}"
+        lk1 = SingleInstanceLock(m_name, e_name)
+        lk2 = SingleInstanceLock(m_name, e_name)
+        lk3 = None
+        got_show = threading.Event()
+        try:
+            acq1 = lk1.acquire()
+            acq2 = lk2.acquire()
+            lst_ok = lk1.start_listener(got_show.set)
+            sig_ok = lk2.signal_show_existing()
+            cb_got = got_show.wait(2.0)
+            lk2.close()
+            lk1.close()
+            time.sleep(0.15)
+            lk3 = SingleInstanceLock(m_name, e_name)
+            re_acq = lk3.acquire()
+            check("T7f", "单实例互斥锁拦截第二实例、命名事件唤起首实例、关闭后释放锁",
+                  acq1 and not acq2 and lst_ok and sig_ok and cb_got and re_acq,
+                  f"{acq1}/{acq2} sig={sig_ok} cb={cb_got} reacq={re_acq}")
+        finally:
+            lk2.close()
+            lk1.close()
+            if lk3 is not None:
+                lk3.close()
+
+        # T7g 托盘 WM_CLOSE：外部请求退出投递完整 quit（不提前 DestroyWindow），内部 stop 才销毁窗口
+        import types as _types
+        tr_t = ta.TrayApp(ta.TrayState(control_enabled=True))
+        destroyed_hwnds = []
+        tr_t._user32 = _types.SimpleNamespace(
+            DestroyWindow=lambda h: destroyed_hwnds.append(h),
+            DefWindowProcW=lambda *a: 0,
+            PostQuitMessage=lambda c: None,
+        )
+        rc_wm1 = tr_t._window_proc(999001, ta.WM_CLOSE, 0, 0)
+        acts_wm1 = tr_t.poll_actions()
+        acts_wm2 = tr_t.poll_actions()
+        tr_t._window_proc(999001, ta.WM_CLOSE, 0, 0)
+        acts_wm3 = tr_t.poll_actions()
+        no_destroy_before_stop = (destroyed_hwnds == [])
+        tr_t._stopping = True
+        rc_wm2 = tr_t._window_proc(999001, ta.WM_CLOSE, 0, 0)
+        check("T7g", "外部 WM_CLOSE 走主循环完整退出（防只毁托盘残留幽灵进程），stop() 正常销毁窗口",
+              rc_wm1 == 0 and acts_wm1 == ["quit"] and acts_wm2 == [] and acts_wm3 == []
+              and no_destroy_before_stop and rc_wm2 == 0 and destroyed_hwnds == [999001],
+              f"acts={acts_wm1}/{acts_wm3} destroyed={destroyed_hwnds}")
+
+        # T7h 更新英文文案零中文残留（含按钮短标签、嵌套错误、上次安装回滚提示、托盘下载菜单）
+        import re as _re
+        import i18n as _i18n
+        en_samples = [
+            "正在检查更新…", "正在检查…", "正在安装更新 v1.0.3，程序即将重启…", "正在安装更新 v1.0.3…",
+            "正在下载更新 v1.0.3…", "正在下载 42%（点击取消）", "已取消下载 v1.0.3", "正在安装…",
+            "发现新版本 v1.0.3 · 下载并安装", "发现新版本 v1.0.3 · 打开发布页",
+            "发现新版本 v1.0.3（该版本暂无 Windows 发布包）", "发现新版本 v1.0.3",
+            "安装并重启 v1.0.3", "更新包 v1.0.3 已下载 · 打开目录", "更新包 v1.0.3 已下载，可安装并重启",
+            "更新包 v1.0.3 已下载（源码模式请使用发布版手动替换）", "已是最新版本 v1.0.2", "当前版本 v1.0.2",
+            "更新包不存在，请重新下载", "找不到当前程序所在目录", "程序目录不可写，无法自动更新，请打开发布页手动下载",
+            "下载更新失败：更新包文件已损坏，请重新下载", "检查更新失败：下载内容不是有效的 Windows 程序（可能下载到了错误页面）",
+            "更新包大小不一致（123/456 字节）", "更新包 SHA-256 校验失败", "下载到的更新包为空",
+            "下载超时，请检查网络后重试", "无法创建临时目录：拒绝访问", "网络或写入错误：连接中断",
+            "启动更新程序失败：拒绝访问", "更新包文件已损坏", "找不到程序目录",
+            "上次更新后新版本未能正常启动，已自动恢复原版本，请打开发布页手动安装",
+            "上次更新新版本启动失败，已恢复原版本", "上次更新替换文件失败，原版本未受影响",
+            "上次自动更新未正常完成", "上次自动更新未正常完成，如当前版本异常请打开发布页手动安装",
+            "QuickFinger 更新",
+        ]
+        untranslated = [s for s in en_samples if _re.search(r"[\u4e00-\u9fff]", _i18n.tr_updater(s, "en"))]
+        btn_labels = ["检查更新", "打开发布页", "下载更新", "安装并重启", "重试下载", "重试安装",
+                      "取消下载", "正在检查…", "正在安装…", "打开下载目录"]
+        bad_btns = [s for s in btn_labels if _re.search(r"[\u4e00-\u9fff]", _i18n.tr_update_button(s, "en"))]
+        check("T7h", "全部更新状态/按钮/嵌套错误/回滚提示英文翻译无中文残留",
+              not untranslated and not bad_btns, f"untranslated={untranslated} bad_btns={bad_btns}")
+
+        # T7i 安装启动失败可“重试安装”（保留已下载包）、目录不可写改“打开发布页”、重启后回读失败回滚记录
+        if os.name == "nt":
+            c_target = os.path.join(tmp, "inst_target", "QuickFinger.exe")
+            os.makedirs(os.path.dirname(c_target), exist_ok=True)
+            with open(c_target, "wb") as f:
+                f.write(b"MZ_OLD_BINARY")
+
+            def make_ready_mgr(name):
+                m_i = up.UpdateManager(api_url=f"{base}/releases/latest", timeout=3.0,
+                                       current_version="0.1.0", frozen=True,
+                                       temp_dir=os.path.join(tmp, name),
+                                       target_exe=c_target, target_pid=999999, restart_args=[],
+                                       opener=opener, open_url=opened_urls.append)
+                set_release("v0.41.0", [win_asset(asset_exe)])
+                m_i.check()
+                m_i.start_download()
+                return m_i, m_i.wait(5.0)
+
+            m_i1, s_i1 = make_ready_mgr("updates_inst_retry")
+            orig_popen2 = up.subprocess.Popen
+
+            def _boom_popen(*a, **kw):
+                raise OSError("simulated spawn failure")
+
+            up.subprocess.Popen = _boom_popen
+            try:
+                ok_fail = m_i1.install_and_restart()
+            finally:
+                up.subprocess.Popen = orig_popen2
+            s_i_fail = m_i1.snapshot()
+            ok_retry_call = m_i1.primary_action()   # Popen 已恢复 -> 用已下载包直接重试安装
+            s_i_ok = m_i1.snapshot()
+            check("T7i", "启动更新程序失败 -> 主按钮重试安装并复用已下载包，重试后进入安装",
+                  s_i1["state"] == "ready" and not ok_fail and s_i_fail["state"] == "error"
+                  and s_i_fail["primary_label"] == "重试安装" and s_i_fail["primary_action"] == "install"
+                  and ok_retry_call and s_i_ok["state"] == "installing"
+                  and m_i1.consume_restart_request() is True,
+                  f"fail={s_i_fail['primary_label']} after={s_i_ok['state']}")
+
+            # 目录不可写：直接打开发布页，不引导无意义重下/重试
+            m_i2, _ = make_ready_mgr("updates_inst_ro")
+            orig_mkstemp = up.tempfile.mkstemp
+            up.tempfile.mkstemp = lambda *a, **kw: (_ for _ in ()).throw(OSError("Access denied"))
+            try:
+                ok_ro = m_i2.install_and_restart()
+            finally:
+                up.tempfile.mkstemp = orig_mkstemp
+            s_ro = m_i2.snapshot()
+            opened_before = len(opened_urls)
+            m_i2.primary_action()
+            check("T7i2", "程序目录不可写 -> 主按钮打开发布页且点击确实打开页面（不循环重下）",
+                  not ok_ro and s_ro["state"] == "error" and s_ro["primary_label"] == "打开发布页"
+                  and s_ro["primary_action"] == "open_page" and len(opened_urls) == opened_before + 1,
+                  f"{s_ro['primary_label']} {s_ro.get('error')}")
+
+            # 重启后读取上次安装失败结果 JSON（UTF-8 BOM）-> 显示失败/回滚原因并打开发布页
+            m_tmp = os.path.join(tmp, "updates_prev_result")
+            os.makedirs(m_tmp, exist_ok=True)
+            res_file = os.path.join(m_tmp, "install_result.json")
+            with open(res_file, "w", encoding="utf-8-sig") as f:
+                json.dump({"ok": False, "stage": "rolled_back",
+                           "message": "new exe exited early; rolled back", "target": c_target}, f)
+            m_prev = up.UpdateManager(frozen=True, temp_dir=m_tmp, target_exe=c_target,
+                                      target_pid=999999, opener=opener, open_url=[])
+            s_prev = m_prev.snapshot()
+            check("T7i3", "重启后读取上次自动回滚结果并消费删除结果文件、主按钮引导手动安装",
+                  s_prev["state"] == "error" and s_prev["primary_action"] == "open_page"
+                  and s_prev["primary_label"] == "打开发布页" and "恢复原版本" in s_prev["message"]
+                  and not os.path.exists(res_file),
+                  f"{s_prev['state']} {s_prev.get('error')}")
+
+            # T7j 安装脚本真实执行：新 exe 启动即非零退出 -> 自动回滚旧 exe、重启旧版、写 rolled_back 结果
+            rb_dir = os.path.join(tmp, "install_rb_real")
+            os.makedirs(rb_dir, exist_ok=True)
+            rb_target = os.path.join(rb_dir, "QuickFinger.exe")
+            rb_src = os.path.join(rb_dir, "quickefiger-windows.exe")
+            where_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "where.exe")
+            if os.path.isfile(where_exe):
+                shutil.copy2(where_exe, rb_target)
+                with open(rb_src, "wb") as f_out:
+                    f_out.write(open(where_exe, "rb").read() + b"QF_BROKEN_NEW_OVERLAY_BYTES")
+                old_hash = hashlib.sha256(open(rb_target, "rb").read()).hexdigest()
+                new_hash = hashlib.sha256(open(rb_src, "rb").read()).hexdigest()
+                rb_script = os.path.join(rb_dir, "install_update.ps1")
+                rb_log = os.path.join(rb_dir, "install.log")
+                rb_res = os.path.join(rb_dir, "install_result.json")
+                with open(rb_script, "w", encoding="ascii", newline="\r\n") as f:
+                    f.write(up.build_install_script())
+                env_rb = os.environ.copy()
+                env_rb.update({
+                    "QF_UPDATE_TARGET": rb_target, "QF_UPDATE_SOURCE": rb_src,
+                    "QF_UPDATE_PID": "999999", "QF_UPDATE_WORKDIR": rb_dir,
+                    "QF_UPDATE_LOG": rb_log, "QF_UPDATE_RESULT": rb_res,
+                    "QF_UPDATE_ARGS": "/__qf_nonexistent_switch__",
+                    "_PYI_APPLICATION_HOME_DIR": os.path.join(tmp, "_MEI_deadbeef"),
+                })
+                r_rb = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive",
+                     "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                     "-File", rb_script],
+                    env=env_rb, cwd=rb_dir, capture_output=True, timeout=45,
+                )
+                rb_log_txt = (open(rb_log, encoding="utf-8-sig", errors="replace").read()
+                              if os.path.exists(rb_log) else "")
+                rb_res_obj = (json.loads(open(rb_res, encoding="utf-8-sig").read())
+                              if os.path.exists(rb_res) else {})
+                rb_now_hash = (hashlib.sha256(open(rb_target, "rb").read()).hexdigest()
+                               if os.path.exists(rb_target) else None)
+                check("T7j", "新 exe 启动后立即崩溃（非零退出）-> 安装脚本自动从同卷 .bak 回滚旧版并写结果 JSON",
+                      old_hash != new_hash and r_rb.returncode == 7
+                      and rb_now_hash == old_hash and "restore ok" in rb_log_txt
+                      and rb_res_obj.get("ok") is False and rb_res_obj.get("stage") == "rolled_back"
+                      and not os.path.exists(rb_target + ".bak"),
+                      f"rc={r_rb.returncode} stage={rb_res_obj.get('stage')} hash_match={rb_now_hash == old_hash}")
+            else:
+                check("T7j", "回滚实测跳过（无 where.exe）", True)
+
     finally:
         if server is not None:
             server.shutdown()

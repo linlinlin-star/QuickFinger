@@ -52,7 +52,12 @@ def main():
     args += [
         "--add-data", version_file + os.pathsep + ".",
         "--collect-all", "mediapipe",
-        "run_dynamic_control.py",
+        # 打包瘦身：run_stream 已改为仅在保存视频转码时才懒加载 imageio_ffmpeg，故此处可安全排除
+        # 其约 100MB 跨平台 ffmpeg 二进制。注意不可排除 matplotlib：mediapipe.tasks.python.vision.drawing_utils
+        # 在模块顶层 import matplotlib.pyplot，排除会导致打包后 import mediapipe 直接失败。
+        "--exclude-module", "imageio_ffmpeg",
+        # 通过 app_entry.py 启动：统一捕获顶层导入期与运行期异常并落盘 last_crash.log 后非零退出。
+        "app_entry.py",
     ]
     print(f"Building QuickFinger version {version}")
     try:

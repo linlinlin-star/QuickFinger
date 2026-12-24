@@ -2,7 +2,8 @@ name: CI Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, debug]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -41,7 +42,9 @@ jobs:
             "gesture_media/user_clip/mapping/test_mapping.py",
             "gesture_media/user_clip/settings_code/test_settings_code.py",
             "gesture_media/user_clip/gitcode_release/test_gitcode_release.py",
-            "gesture_media/user_clip/release/test_release_packaging.py"
+            "gesture_media/user_clip/release/test_release_packaging.py",
+            "gesture_media/user_clip/custom_gestures/test_custom_gestures.py",
+            "gesture_media/user_clip/system_resilience/test_system_resilience.py"
           )
           $failed = @()
           foreach ($t in $tests) {

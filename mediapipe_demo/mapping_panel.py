@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 import cv2
 import numpy as np
@@ -20,6 +21,13 @@ from PIL import Image, ImageDraw
 
 import run_stream as rs
 from control_panel import BG_BOTTOM, BG_TOP, BTN_BG, BTN_HOVER, LINE, TEXT, TEXT_DIM, TEXT_MUTED, _clamp
+from custom_gesture_runtime import (
+    CUSTOM_GESTURE_ACTIONS,
+    MAX_CUSTOM_GESTURES,
+    RecordingSession,
+    custom_action_label as custom_action_text,
+    custom_name_display,
+)
 from gesture_mapping import (
     DEFAULT_MAPPING,
     GESTURE_ICONS,
@@ -76,6 +84,28 @@ RESET_RECT = (RIGHT - 132, 692, RIGHT, 724)
 DEFAULT_LINE_Y = 366
 BOTTOM_LINE_Y = 684
 
+# 顶部标签页：内置映射（默认，像素布局与旧版完全一致） / 自定义手势
+TAB_BUILTIN = "builtin"
+TAB_CUSTOM = "custom"
+TAB_BUILTIN_RECT = (162, 8, 286, 40)
+TAB_CUSTOM_RECT = (294, 8, RIGHT, 40)
+
+# 自定义手势页布局（单色暗色，正文字号 ≥ 12，一屏放下全部最多 6 个手势，无需滚动）
+CUSTOM_RECORD_RECT = (PAD, 110, RIGHT, 158)
+CUSTOM_STATUS_Y = 168
+CUSTOM_LIST_TOP = 200
+CUSTOM_ROW_H = 70
+CUSTOM_ROW_GAP = 8
+
+# 标准 21 点手部骨架连线（用于把录制模板画成单色小手型缩略图，无需额外图标资源）
+HAND_EDGES = (
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
+)
+
 
 class MappingPanel:
     """手势映射窗口（自绘 + OpenCV HighGUI 鼠标交互）。"""
@@ -86,7 +116,15 @@ class MappingPanel:
         self.icon_dir = icon_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                  "assets", "gesture_icons")
         self._selected = None       # 当前展开候选手势的动作（None = 未选中）
-        self._hover = None          # ("row", action) / ("cand", gesture) / ("reset",)
+        self._hover = None          # ("row", action) / ("cand", gesture) / ("reset",) / ("tab", tab) / 自定义页命中
+        self._tab = TAB_BUILTIN
+        self._recording = None
+        self._record_target = None
+        self._record_action = "left"
+        self._last_record_feed_clock = None
+        self._last_recording_info = {"status": "idle", "pct": 0, "progress": 0.0}
+        self._pending_delete = None
+        self._pending_delete_until = 0.0
         self._force_render = True
         self._cache_img = None
         self._cache_sig = None
@@ -142,6 +180,131 @@ class MappingPanel:
         self._apply_mapping(dict(DEFAULT_MAPPING))
         self._selected = None
 
+    # ------------------------------------------------------------------ 自定义手势页
+    def _runtime(self):
+        return getattr(self.controller, "custom_runtime", None)
+
+    def custom_items(self) -> list[dict]:
+        rt = self._runtime()
+        return rt.list_items() if rt is not None else []
+
+    @staticmethod
+    def custom_row_rect(index: int):
+        y0 = CUSTOM_LIST_TOP + index * (CUSTOM_ROW_H + CUSTOM_ROW_GAP)
+        return (PAD, y0, RIGHT, y0 + CUSTOM_ROW_H)
+
+    @staticmethod
+    def _custom_btn_rects(row_rect):
+        x1, ry0, ry1 = row_rect[2], row_rect[1] + 15, row_rect[3] - 15
+        return (
+            (x1 - 320, ry0, x1 - 188, ry1),
+            (x1 - 180, ry0, x1 - 92, ry1),
+            (x1 - 84, ry0, x1 - 4, ry1),
+        )
+
+    def set_tab(self, tab: str):
+        if tab not in (TAB_BUILTIN, TAB_CUSTOM):
+            return
+        self._tab = tab
+        self._selected = None
+        self._pending_delete = None
+        if tab != TAB_CUSTOM:
+            self.cancel_recording()
+        self._force_render = True
+
+    def start_recording(self, target_name: str | None = None) -> bool:
+        """开始录制新手势（target_name=None）或重录指定手势的手型。"""
+        rt = self._runtime()
+        if rt is None:
+            return False
+        items = rt.list_items()
+        if target_name is None:
+            if len(items) >= MAX_CUSTOM_GESTURES:
+                return False
+            action_key = "left"
+        else:
+            found = next((it for it in items if it["name"] == target_name), None)
+            if found is None:
+                return False
+            action_key = found["action_key"]
+        self._recording = RecordingSession()
+        self._record_target = target_name
+        self._record_action = action_key
+        self._last_record_feed_clock = None
+        self._last_recording_info = self._recording.info()
+        self._pending_delete = None
+        self._force_render = True
+        return True
+
+    def cancel_recording(self):
+        self._recording = None
+        self._record_target = None
+        self._force_render = True
+
+    def feed_recording(self, landmarks) -> dict:
+        """向当前录制会话喂一帧关键点；稳定集齐后自动写入模板库。"""
+        if self._recording is None:
+            return {"status": "idle", "pct": 0, "progress": 0.0, "feature": None}
+        info = self._recording.feed(landmarks)
+        if info["status"] == "done" and info.get("feature") is not None:
+            rt = self._runtime()
+            saved_name = None
+            if rt is not None:
+                saved_name = rt.add_gesture(info["feature"], self._record_action,
+                                           name=self._record_target)
+            self._recording = None
+            self._record_target = None
+            info["saved_name"] = saved_name
+        self._last_recording_info = info
+        self._force_render = True
+        return info
+
+    def _tick_state(self):
+        """每帧 render 前推进：过期删除确认自动取消、按 controller 帧时钟推进录制采集。"""
+        if self._pending_delete is not None and time.monotonic() > self._pending_delete_until:
+            self._pending_delete = None
+            self._pending_delete_until = 0.0
+            self._force_render = True
+        if self._recording is None:
+            return
+        c_clock = getattr(self.controller, "clock", None)
+        if c_clock is not None and c_clock == self._last_record_feed_clock:
+            return
+        self._last_record_feed_clock = c_clock
+        self.feed_recording(getattr(self.controller, "last_landmarks", None))
+
+    def cycle_custom_action(self, name: str) -> str | None:
+        rt = self._runtime()
+        if rt is None:
+            return None
+        cur = next((it for it in rt.list_items() if it["name"] == name), None)
+        if cur is None:
+            return None
+        keys = CUSTOM_GESTURE_ACTIONS
+        cur_idx = keys.index(cur["action_key"]) if cur["action_key"] in keys else 0
+        nxt = keys[(cur_idx + 1) % len(keys)]
+        rt.set_action(name, nxt)
+        self._pending_delete = None
+        self._force_render = True
+        return nxt
+
+    def delete_custom(self, name: str, now: float | None = None) -> bool:
+        """两步确认删除：第一次点击进入待确认状态（2.5 秒内有效），第二次才真正删除。"""
+        rt = self._runtime()
+        if rt is None:
+            return False
+        now = time.monotonic() if now is None else float(now)
+        if self._pending_delete == name and now <= self._pending_delete_until:
+            ok = rt.delete_gesture(name)
+            self._pending_delete = None
+            self._pending_delete_until = 0.0
+            self._force_render = True
+            return bool(ok)
+        self._pending_delete = name
+        self._pending_delete_until = now + 2.5
+        self._force_render = True
+        return False
+
     # ------------------------------------------------------------------ 布局 / 命中
     @staticmethod
     def _inside(x, y, rect) -> bool:
@@ -168,6 +331,27 @@ class MappingPanel:
         return self._cand_rect(MAPPABLE_GESTURES.index(gesture))
 
     def _hit(self, lx, ly):
+        if self._inside(lx, ly, TAB_BUILTIN_RECT):
+            return ("tab", TAB_BUILTIN)
+        if self._inside(lx, ly, TAB_CUSTOM_RECT):
+            return ("tab", TAB_CUSTOM)
+        if self._tab == TAB_CUSTOM:
+            if self._inside(lx, ly, CUSTOM_RECORD_RECT):
+                return ("custom_record",)
+            items = self.custom_items()
+            for i, it in enumerate(items[:MAX_CUSTOM_GESTURES]):
+                r = self.custom_row_rect(i)
+                if not self._inside(lx, ly, r):
+                    continue
+                ba, br, bd = self._custom_btn_rects(r)
+                if self._inside(lx, ly, ba):
+                    return ("custom_action", it["name"])
+                if self._inside(lx, ly, br):
+                    return ("custom_rerecord", it["name"])
+                if self._inside(lx, ly, bd):
+                    return ("custom_delete", it["name"])
+                return ("custom_row", it["name"])
+            return None
         for i, action in enumerate(MAPPABLE_ACTIONS):
             if self._inside(lx, ly, self._row_rect(i)):
                 return ("row", action)
@@ -184,12 +368,26 @@ class MappingPanel:
         hit = self._hit(lx, ly)
         if hit is None:
             return None
-        if hit[0] == "row":
+        kind = hit[0]
+        if kind == "tab":
+            self.set_tab(hit[1])
+        elif kind == "custom_record":
+            if self._recording is not None:
+                self.cancel_recording()
+            else:
+                self.start_recording(None)
+        elif kind == "custom_action":
+            self.cycle_custom_action(hit[1])
+        elif kind == "custom_rerecord":
+            self.start_recording(hit[1])
+        elif kind == "custom_delete":
+            self.delete_custom(hit[1])
+        elif kind == "row":
             self.select_action(hit[1])
-        elif hit[0] == "cand":
+        elif kind == "cand":
             if self._selected:
                 self.assign(self._selected, hit[1])
-        elif hit[0] == "reset":
+        elif kind == "reset":
             self.reset_defaults()
         return hit
 
@@ -306,15 +504,65 @@ class MappingPanel:
         """固定手势对照表（只读）：[(图标名, 手势名, 动作文案)]。"""
         return fixed_gesture_items(lang, self._hold_seconds)
 
-    def _signature(self):
+    def _canvas_signature(self):
+        """只包含 PIL 逻辑层画布内容的签名（不含视图缩放，缩放变化只重做 cv2 resize）。"""
         lang = self._lang()
-        return (tuple(sorted(self.mapping().items())), self._selected, self._hover, lang,
-                tuple(self._fixed_items(lang)),
-                int(self._view_w), int(self._view_h), round(self._scale, 4))
+        if self._tab == TAB_BUILTIN:
+            return (self._tab, tuple(sorted(self.mapping().items())), self._selected,
+                    self._hover, lang, tuple(self._fixed_items(lang)))
+        rt = self._runtime()
+        lm = rt.last_match if rt is not None else None
+        rec_sig = None
+        if self._recording is not None:
+            inf = self._last_recording_info
+            rec_sig = (inf.get("status"), int(inf.get("pct", 0)))
+        items_sig = tuple((it["name"], it["action_key"]) for it in self.custom_items())
+        return (self._tab, lang, self._hover, items_sig, rec_sig,
+                self._pending_delete, (lm["name"] if lm else None))
+
+    def _signature(self):
+        return self._canvas_signature() + (int(self._view_w), int(self._view_h),
+                                           round(self._scale, 4))
+
+    @staticmethod
+    def _skeleton_icon(feature_vec, size: int = 44) -> Image.Image:
+        """把 42 维手型特征画成单色小手型骨架缩略图（无需外部图标文件）。"""
+        icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        d = ImageDraw.Draw(icon)
+        d.rounded_rectangle((0, 0, size - 1, size - 1), radius=11, fill=(28, 28, 28, 255),
+                            outline=(54, 54, 54, 255), width=1)
+        if feature_vec is not None and len(feature_vec) == 42:
+            pts = np.asarray(feature_vec, dtype=float).reshape(21, 2)
+            scale = size / 3.2
+            px = size * 0.5 + pts[:, 0] * scale
+            py = size * 0.84 + pts[:, 1] * scale
+            coords = [(float(px[i]), float(py[i])) for i in range(21)]
+            for a, b in HAND_EDGES:
+                d.line([coords[a], coords[b]], fill=(172, 172, 172, 255), width=2)
+            for i in (0, 4, 8, 12, 16, 20):
+                x, y = coords[i]
+                r = 1.8
+                d.ellipse((x - r, y - r, x + r, y + r), fill=(238, 238, 238, 255))
+        return icon
+
+    def _draw_tab_button(self, d, rect, label, active: bool, hover: bool):
+        x0, y0, x1, y1 = [int(v) for v in rect]
+        fill = (44, 44, 44) if active else ((30, 30, 30) if hover else (22, 22, 22))
+        outline = (150, 150, 150) if active else ((80, 80, 80) if hover else (44, 44, 44))
+        d.rounded_rectangle((x0, y0, x1, y1), radius=10, fill=fill, outline=outline, width=1)
+        f = self._font(13.5, active)
+        bb = d.textbbox((0, 0), label, font=f)
+        tw = bb[2] - bb[0]
+        if tw > (x1 - x0) - 12:
+            f = self._font(12.5, active)
+            bb = d.textbbox((0, 0), label, font=f)
+            tw = bb[2] - bb[0]
+        th = bb[3] - bb[1]
+        d.text(((x0 + x1 - tw) / 2 - bb[0], (y0 + y1 - th) / 2 - bb[1] - 1), label, font=f,
+               fill=TEXT if (active or hover) else TEXT_DIM)
 
     def _render_logical(self) -> Image.Image:
         lang = self._lang()
-        m = self.mapping()
 
         # 背景纵向微渐变（与控制面板一致）
         t = np.linspace(0.0, 1.0, MAP_H, dtype=np.float32)[:, None]
@@ -324,12 +572,18 @@ class MappingPanel:
         img = Image.fromarray(bg, "RGB")
         d = ImageDraw.Draw(img)
 
-        # ---- 顶栏：品牌 + 标题 ----
+        # ---- 顶栏：品牌 + 双页签（内置映射 / 自定义手势） ----
         d.text((PAD, 13), "QuickFinger", font=self._font(20, True), fill=TEXT)
-        title = tr("手势映射", lang)
-        tf = self._font(13)
-        d.text((RIGHT - d.textbbox((0, 0), title, font=tf)[2], 17), title, font=tf, fill=TEXT_DIM)
+        self._draw_tab_button(d, TAB_BUILTIN_RECT, tr("内置映射", lang), self._tab == TAB_BUILTIN,
+                              self._hover == ("tab", TAB_BUILTIN))
+        self._draw_tab_button(d, TAB_CUSTOM_RECT, tr("自定义手势", lang), self._tab == TAB_CUSTOM,
+                              self._hover == ("tab", TAB_CUSTOM))
         d.line([(PAD, 48), (RIGHT, 48)], fill=LINE, width=1)
+
+        if self._tab == TAB_CUSTOM:
+            return self._render_custom_body(img, d, lang)
+
+        m = self.mapping()
 
         # ---- 说明（两行） ----
         d.text((PAD, 58), tr("点一行动作，再为它选一个手势", lang),
@@ -438,16 +692,111 @@ class MappingPanel:
                           hover=(self._hover == ("reset",)), dim=default_now)
         return img
 
+    def _render_custom_body(self, img: Image.Image, d: ImageDraw.ImageDraw, lang: str) -> Image.Image:
+        items = self.custom_items()
+        rt = self._runtime()
+
+        d.text((PAD, 58), tr("比一下你的手型，执行专属动作", lang), font=self._font(14), fill=TEXT_DIM)
+        sub_f = self._font(12)
+        sub = self._fit_text(d, tr("录完请松开手一次再使用 · 调节模式内不触发", lang), sub_f, RIGHT - PAD)
+        d.text((PAD, 81), sub, font=sub_f, fill=TEXT_MUTED)
+
+        # 大录制按钮（录制中显示单色进度条并支持点击取消）
+        rx0, ry0, rx1, ry1 = [int(v) for v in CUSTOM_RECORD_RECT]
+        rec_hover = self._hover == ("custom_record",)
+        full = (len(items) >= MAX_CUSTOM_GESTURES) and self._recording is None
+        if self._recording is not None:
+            pct = int(self._last_recording_info.get("pct", 0))
+            label = self._fit_text(d, f"{tr('正在录制… 请保持手势不动', lang)} {pct}%",
+                                  self._font(14), rx1 - rx0 - 24)
+            d.rounded_rectangle((rx0, ry0, rx1, ry1), radius=11, fill=(34, 34, 34),
+                                outline=(120, 120, 120), width=1)
+            inner_w = int((rx1 - rx0 - 24) * max(0, min(100, pct)) / 100.0)
+            if inner_w > 0:
+                d.rounded_rectangle((rx0 + 12, ry1 - 8, rx0 + 12 + inner_w, ry1 - 4), radius=2,
+                                    fill=(214, 214, 214))
+        else:
+            label = tr("手势库已满（最多 6 个）", lang) if full else tr("+ 录制新手势", lang)
+            label = self._fit_text(d, label, self._font(14), rx1 - rx0 - 24)
+            d.rounded_rectangle((rx0, ry0, rx1, ry1), radius=11,
+                                fill=(36, 36, 36) if rec_hover and not full else BTN_BG)
+        bf = self._font(14, True)
+        bb = d.textbbox((0, 0), label, font=bf)
+        d.text(((rx0 + rx1 - (bb[2] - bb[0])) / 2 - bb[0], ry0 + 14), label, font=bf,
+               fill=TEXT_MUTED if full else TEXT)
+
+        # 状态行：录制提示 / 实时匹配到的自定义手势
+        if self._recording is not None:
+            st = self._last_recording_info.get("status", "collecting")
+            if not bool(getattr(self.controller, "camera_active", True)):
+                stxt = tr("摄像头暂停中，恢复接管后再录制", lang)
+            elif st == "no_hand":
+                stxt = tr("未检测到手，请把手伸到摄像头前", lang)
+            elif st == "unsteady":
+                stxt = tr("手在移动，请保持手型不动", lang)
+            else:
+                stxt = tr("点击上方按钮可取消", lang)
+        else:
+            lm = rt.last_match if rt is not None else None
+            matched_name = custom_name_display(lm["name"], lang) if lm else tr("未命中", lang)
+            stxt = f"{tr('当前命中', lang)}: {matched_name}"
+        stf = self._font(12.5)
+        stxt = self._fit_text(d, stxt, stf, RIGHT - PAD)
+        d.text((PAD, CUSTOM_STATUS_Y), stxt, font=stf, fill=TEXT_DIM)
+
+        if not items:
+            t1 = tr("还没有自定义手势", lang)
+            t2f = self._font(13)
+            t2 = self._fit_text(d, tr("点上方按钮录一个：保持手型约半秒自动完成", lang),
+                                t2f, RIGHT - PAD)
+            d.text((PAD, CUSTOM_LIST_TOP + 70), t1, font=self._font(15, True), fill=TEXT)
+            d.text((PAD, CUSTOM_LIST_TOP + 102), t2, font=t2f, fill=TEXT_DIM)
+        else:
+            lm_name = rt.last_match["name"] if (rt is not None and rt.last_match) else None
+            for i, it in enumerate(items[:MAX_CUSTOM_GESTURES]):
+                r = self.custom_row_rect(i)
+                x0, y0, x1, y1 = [int(v) for v in r]
+                is_live = lm_name == it["name"]
+                d.rounded_rectangle((x0, y0, x1, y1), radius=12,
+                                    fill=(30, 30, 30) if is_live else (23, 23, 23),
+                                    outline=(110, 110, 110) if is_live else (46, 46, 46), width=1)
+                icon = self._skeleton_icon(it.get("feature"), 44)
+                img.paste(icon, (x0 + 10, y0 + (CUSTOM_ROW_H - 44) // 2), icon)
+
+                nm_f = self._font(16, True)
+                nm = self._fit_text(d, custom_name_display(it["name"], lang), nm_f, (x1 - 332) - (x0 + 64))
+                d.text((x0 + 64, y0 + 24), nm, font=nm_f, fill=TEXT)
+
+                ba, br, bd = self._custom_btn_rects(r)
+                self._draw_button(d, ba, custom_action_text(it["action_key"], lang),
+                                  hover=self._hover == ("custom_action", it["name"]), dim=False)
+                self._draw_button(d, br, tr("重录", lang),
+                                  hover=self._hover == ("custom_rerecord", it["name"]), dim=False)
+                confirming = self._pending_delete == it["name"]
+                self._draw_button(d, bd, tr("确认?", lang) if confirming else tr("删除", lang),
+                                  hover=(self._hover == ("custom_delete", it["name"])) or confirming,
+                                  dim=not confirming)
+                if confirming:
+                    d.rounded_rectangle([int(v) for v in bd], radius=10, outline=(216, 216, 216), width=2)
+
+        d.line([(PAD, BOTTOM_LINE_Y), (RIGHT, BOTTOM_LINE_Y)], fill=LINE, width=1)
+        hf = self._font(12)
+        hint = self._fit_text(d, tr("自定义手势只在接管开启且非音量/亮度/缩放模式时触发", lang),
+                              hf, RIGHT - PAD)
+        d.text((PAD, 704), hint, font=hf, fill=TEXT_MUTED)
+        return img
+
     def render(self, force: bool = False) -> np.ndarray:
         self._sync_view_size()
+        self._tick_state()
         sig = self._signature()
         if not force and not self._force_render and self._cache_img is not None and sig == self._cache_sig:
             return self._cache_img
 
-        logical_sig = sig[:5]
-        if self._logical_canvas is None or self._logical_sig != logical_sig:
+        canvas_sig = self._canvas_signature()
+        if self._logical_canvas is None or self._logical_sig != canvas_sig:
             self._logical_canvas = self._render_logical()
-            self._logical_sig = logical_sig
+            self._logical_sig = canvas_sig
 
         scale = self._scale
         tw = max(1, int(round(MAP_W * scale)))
@@ -486,6 +835,9 @@ class MappingPanel:
         self._view_w, self._view_h = max(380, w), max(380, h)
         self._selected = None
         self._hover = None
+        self._tab = TAB_BUILTIN
+        self._pending_delete = None
+        self.cancel_recording()
         self._update_view_transform()
         self._force_render = True
         cv2.setMouseCallback(MAPPING_TITLE, self.on_mouse)
