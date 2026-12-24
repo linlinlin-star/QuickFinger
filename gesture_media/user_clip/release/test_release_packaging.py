@@ -14,6 +14,7 @@ os.chdir(ROOT)
 
 import build_release as br          # noqa: E402
 import run_dynamic_control as dmc   # noqa: E402
+import version as vmod              # noqa: E402
 
 FAILS = []
 
@@ -136,14 +137,19 @@ def main():
     check("P3c", "安装向导图片存在且尺寸符合 Inno（左侧 164x314、右上 55x55）", ok_imgs)
 
     print("== P4 Release 更新说明 ==")
-    notes_path = os.path.join(REPO, "docs", "release-notes", "v1.0.1.md")
+    notes_path = os.path.join(REPO, "docs", "release-notes", f"v{vmod.APP_VERSION}.md")
     notes = open(notes_path, encoding="utf-8").read() if os.path.exists(notes_path) else ""
-    check("P4a", "v1.0.1 Release 更新说明存在，中英文均包含模式内调节方式说明",
-          all(k in notes for k in ("音量", "亮度", "缩放", "拇指 + 食指捏合", "拉开", "松开立即停止"))
-          and all(k in notes for k in ("Volume mode", "Brightness mode", "Zoom mode",
-                                       "pinch thumb + index finger", "spread them apart",
-                                       "release to stop immediately")),
+    check("P4a", f"v{vmod.APP_VERSION} Release 更新说明存在且为中英双语",
+          bool(notes) and "## 中文" in notes and "## English" in notes,
           f"len={len(notes)}")
+    notes_101 = os.path.join(REPO, "docs", "release-notes", "v1.0.1.md")
+    notes_101_text = open(notes_101, encoding="utf-8").read() if os.path.exists(notes_101) else ""
+    check("P4a2", "v1.0.1 Release 更新说明中英文均包含模式内调节方式说明",
+          all(k in notes_101_text for k in ("音量", "亮度", "缩放", "拇指 + 食指捏合", "拉开", "松开立即停止"))
+          and all(k in notes_101_text for k in ("Volume mode", "Brightness mode", "Zoom mode",
+                                                "pinch thumb + index finger", "spread them apart",
+                                                "release to stop immediately")),
+          f"len={len(notes_101_text)}")
     wf_path = os.path.join(REPO, ".github", "workflows", "release.yml")
     wf = open(wf_path, encoding="utf-8").read() if os.path.exists(wf_path) else ""
     check("P4b", "Release 工作流从 docs/release-notes/<tag>.md 写入更新说明，并同步导出给 GitCode",

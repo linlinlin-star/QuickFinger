@@ -1,12 +1,12 @@
 ; QuickFinger Windows 安装向导（Inno Setup 6/7 兼容）
 ; 构建前需先运行：python mediapipe_demo\build_release.py
-; 用法：ISCC.exe /DAppVersion=1.0.1 installer\QuickFinger.iss
+; 用法：ISCC.exe /DAppVersion=1.0.2 installer\QuickFinger.iss
 
 #define MyAppName "QuickFinger"
 #define MyAppPublisher "QuickFinger"
 #define MyAppExeName "QuickFinger.exe"
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 
 [Setup]

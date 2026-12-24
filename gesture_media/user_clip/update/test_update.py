@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -155,7 +156,7 @@ def main():
               up.display_version("0.1.0") == "v0.1.0"
               and up.display_version("v1.2") == "v1.2")
         check("T1d", "当前源码版本与 version.py 一致",
-              up.get_current_version() == vmod.APP_VERSION == "1.0.1",
+              up.get_current_version() == vmod.APP_VERSION == "1.0.2",
               up.get_current_version())
         old_env = os.environ.get("QUICKFINGER_VERSION")
         try:
@@ -175,7 +176,7 @@ def main():
         script.encode("ascii")
         check("T1f", "安装脚本包含等待/替换/重启与参数保留",
               all(k in script for k in ("Get-Process", "File]::Replace", "Start-Target",
-                                        "QF_UPDATE_ARGS", "Start-Sleep")),
+                                        "QF_UPDATE_ARGS", "Start-Sleep", "[NullString]::Value")),
               f"len={len(script)}")
         meipass = os.path.join(tmp, "meipass")
         os.makedirs(meipass, exist_ok=True)
@@ -198,6 +199,46 @@ def main():
             else:
                 sys._MEIPASS = old_meipass
         check("T1g", "打包版优先读取随包 app_version.txt", packed_ver == "1.2.3", packed_ver)
+        if os.name == "nt":
+            sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+            cmd_exe = os.path.join(sysroot, "System32", "cmd.exe")
+            where_exe = os.path.join(sysroot, "System32", "where.exe")
+            if os.path.isfile(cmd_exe) and os.path.isfile(where_exe):
+                tdir = os.path.join(tmp, "install_script")
+                os.makedirs(tdir, exist_ok=True)
+                target_exe = os.path.join(tdir, "QuickFinger.exe")
+                source_exe = os.path.join(tdir, "quickefiger-windows.exe")
+                script_path = os.path.join(tdir, "install_update.ps1")
+                log_path = os.path.join(tdir, "install.log")
+                shutil.copy2(where_exe, target_exe)
+                shutil.copy2(cmd_exe, source_exe)
+                with open(script_path, "w", encoding="ascii", newline="\r\n") as f:
+                    f.write(script)
+                env = os.environ.copy()
+                env.update({
+                    "QF_UPDATE_TARGET": target_exe,
+                    "QF_UPDATE_SOURCE": source_exe,
+                    "QF_UPDATE_PID": "999999",
+                    "QF_UPDATE_WORKDIR": tdir,
+                    "QF_UPDATE_LOG": log_path,
+                    "QF_UPDATE_ARGS": "/c exit 0",
+                })
+                r = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive",
+                     "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                     "-File", script_path],
+                    env=env, cwd=tdir, capture_output=True, timeout=30,
+                )
+                log_text = (open(log_path, encoding="utf-8", errors="replace").read()
+                            if os.path.exists(log_path) else "")
+                replaced_ok = (os.path.isfile(target_exe)
+                               and hashlib.sha256(open(target_exe, "rb").read()).hexdigest()
+                               == hashlib.sha256(open(cmd_exe, "rb").read()).hexdigest())
+                check("T1h", "安装脚本在 Windows PowerShell 中实际替换成功（NullString 修复）",
+                      r.returncode == 0 and "replace ok" in log_text and replaced_ok,
+                      f"rc={r.returncode} log={log_text.strip()}")
+            else:
+                check("T1h", "安装脚本实际替换测试跳过（缺系统 exe）", True)
 
         print("== T2 GitHub Release 解析 ==")
         payload = {

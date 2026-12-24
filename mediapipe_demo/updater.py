@@ -1186,22 +1186,25 @@ if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {
 }
 $staged = $target + '.new'
 $replaced = $false
+$lastErr = ''
 for ($i = 0; $i -lt 60; $i++) {
     try {
         [System.IO.File]::Copy($source, $staged, $true)
         if ([System.IO.File]::Exists($target)) {
-            [System.IO.File]::Replace($staged, $target, $null)
+            # PowerShell turns $null into an empty string for File.Replace; pass [NullString]::Value instead
+            [System.IO.File]::Replace($staged, $target, [NullString]::Value)
         } else {
             [System.IO.File]::Move($staged, $target)
         }
         $replaced = $true
         break
     } catch {
+        $lastErr = $_.Exception.Message
         Start-Sleep -Milliseconds 250
     }
 }
 if (-not $replaced) {
-    Write-Log 'replace failed'
+    Write-Log ('replace failed: ' + $lastErr)
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $target) { Start-Target }
     exit 4
