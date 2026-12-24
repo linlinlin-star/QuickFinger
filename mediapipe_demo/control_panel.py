@@ -18,7 +18,7 @@ from updater import display_version, get_current_version
 # 因此窗口标题统一用 ASCII；界面内部文字仍为中文。
 PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 500
-PANEL_H = 1410
+PANEL_H = 1460
 PAD_X = 24
 SLIDER_X0 = 28
 SLIDER_X1 = PANEL_W - 28
@@ -47,6 +47,7 @@ DEFAULT_SETTINGS = {
     "smooth": 0.55,
     "deadzone": 0.0003,
     "jitter": 0.50,
+    "accel": 0.60,
     "swipe_steps": 3,
     "swipe_repeat_s": 0.18,
     "swipe_min_dist": 0.10,
@@ -69,6 +70,7 @@ SETTING_LIMITS = {
     "smooth": (0.10, 0.95),
     "deadzone": (0.0001, 0.0020),
     "jitter": (0.0, 1.0),
+    "accel": (0.0, 1.0),
     "swipe_steps": (1, 10),
     "swipe_repeat_s": (0.08, 0.40),
     "swipe_min_dist": (0.05, 0.25),
@@ -171,6 +173,8 @@ SLIDERS = [
      "decimals": 2, "fmt": "{:.2f}"},
     {"key": "jitter", "label": "手抖抑制", "min": 0.0, "max": 1.0, "step": 0.05,
      "decimals": 2, "fmt": "{:.2f}"},
+    {"key": "accel", "label": "指针加速", "min": 0.0, "max": 1.0, "step": 0.05,
+     "decimals": 2, "fmt": "{:.2f}"},
     {"key": "deadzone", "label": "指针死区", "min": 0.0001, "max": 0.0020, "step": 0.0001,
      "decimals": 4, "fmt": "{:.4f}"},
     {"key": "swipe_steps", "label": "滚动步数", "min": 1, "max": 10, "step": 1,
@@ -197,7 +201,7 @@ SLIDERS = [
 SLIDER_BY_KEY = {s["key"]: s for s in SLIDERS}
 
 SECTIONS = [
-    ("鼠标指针", ["gain", "smooth", "jitter", "deadzone"]),
+    ("鼠标指针", ["gain", "smooth", "jitter", "accel", "deadzone"]),
     ("滚动手势", ["swipe_steps", "swipe_repeat_s", "swipe_min_dist"]),
     ("点击与触发", ["click_cooldown_s"]),
     ("长按触发", ["win_tab_hold_s", "win_d_hold_s"]),
@@ -318,6 +322,8 @@ class ControlPanel:
             c.deadzone = float(value)
         elif key == "jitter":
             c.jitter = max(0.0, min(1.0, float(value)))
+        elif key == "accel":
+            c.accel = max(0.0, min(1.0, float(value)))
         elif key == "swipe_steps":
             c.swipe_steps = max(1, int(round(float(value))))
         elif key == "swipe_repeat_s":

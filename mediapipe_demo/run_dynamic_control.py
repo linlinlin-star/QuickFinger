@@ -1327,7 +1327,8 @@ class DynamicMouseController:
     def __init__(self, backend, screen_w: int, screen_h: int,
                  gain: float = 1.25, deadzone: float = 0.0003, smooth: float = 0.55,
                  swipe_min_dist: float = SWIPE_MIN_DIST, swipe_steps: int = 3,
-                 swipe_repeat_s: float = SWIPE_REPEAT_S, jitter: float = 0.0):
+                 swipe_repeat_s: float = SWIPE_REPEAT_S, jitter: float = 0.0,
+                 accel: float = 0.0):
         self.backend = backend
         self.takeover_enabled = True
         self.screen_w, self.screen_h = int(screen_w), int(screen_h)
@@ -1339,6 +1340,10 @@ class DynamicMouseController:
         # 见 _jitter_params() 与 PointerDenoiser（3 点中值 + One Euro 自适应低通）
         self.jitter = max(0.0, min(1.0, float(jitter)))
         self._jitter_filters = {"_pinch": None, "_drag": None}
+        # 速度自适应加速强度 0~1（控制面板「指针加速」）：0=关闭（与旧行为逐位一致），
+        # 手慢时降低增益便于精确定位、手快时放大增益快速跨屏；见 _accel_factor()
+        self.accel = max(0.0, min(1.0, float(accel)))
+        self._accel_t = {"_pinch": None, "_drag": None}
         self.swipe_min_dist = float(swipe_min_dist)
         self.swipe_min_dist_h = max(self.SWIPE_MIN_DIST_H, self.swipe_min_dist * 1.6)
         self.swipe_steps = max(1, int(swipe_steps))
@@ -1982,6 +1987,41 @@ class DynamicMouseController:
             (self.JITTER_MIN_CUTOFF_LOW / self.JITTER_MIN_CUTOFF_HIGH) ** j)
         return min_cutoff, self.JITTER_BETA
 
+    # ---- 速度自适应增益（控制面板「指针加速」0~1）----
+    # 思路参考 Gesture-Controlled-Virtual-Mouse 的 Controller.get_position：手慢时降低增益便于精确定位，
+    # 手快时放大增益快速跨屏（它按单帧屏幕像素分段：<5px 不动、5~30px 线性升到 2.1×、>30px 固定 2.1×）。
+    # 这里换算成「屏幕宽度/秒」的手速（单帧指针像素位移 / 屏幕宽 / 帧间隔 dt），与分辨率、帧率无关：
+    #   1080p@30fps 下 5px/帧 ≈ 0.08 屏宽/秒，30px/帧 ≈ 0.47 屏宽/秒，正好对上参考项目的 5px / 30px 分段点。
+    # 慢速端 → low_k，快速端 → fast_k，中间 smoothstep 平滑过渡，避免速度在阈值附近抖动时增益跳变。
+    # 强度 a=0 时直接返回 1.0（与旧行为逐位一致）。
+    ACCEL_V_LO = 0.08        # 慢速端阈值（屏宽/秒）：30fps 1080p 横向约 5px/帧
+    ACCEL_V_HI = 0.50        # 快速端阈值（屏宽/秒）：30fps 1080p 横向约 30px/帧
+    ACCEL_SLOW_DROP = 0.65   # 强度 1.0 时慢速增益 1 - 0.65 = 0.35×
+    ACCEL_FAST_BOOST = 1.10  # 强度 1.0 时快速增益 1 + 1.10 = 2.10×
+    ACCEL_DT_DEFAULT = 1.0 / 30.0
+    ACCEL_DT_MAX = 0.15      # 掉帧/切后台后不放大速度
+
+    def _accel_factor(self, dx: float, dy: float, prefix: str) -> float:
+        """按当前指针位移（归一化画面坐标）算速度自适应增益倍数。"""
+        a = float(getattr(self, "accel", 0.0))
+        if a <= 1e-6:
+            return 1.0
+        a = max(0.0, min(1.0, a))
+        now = float(getattr(self, "clock", 0.0))
+        last = self._accel_t.get(prefix)
+        self._accel_t[prefix] = now
+        dt = self.ACCEL_DT_DEFAULT if last is None else (now - last)
+        if dt <= 1e-4:
+            dt = self.ACCEL_DT_DEFAULT
+        dt = min(dt, self.ACCEL_DT_MAX)
+        v = math.hypot(dx * self.screen_w, dy * self.screen_h) / max(1.0, float(self.screen_w)) / dt
+        t = (v - self.ACCEL_V_LO) / (self.ACCEL_V_HI - self.ACCEL_V_LO)
+        t = 0.0 if t <= 0.0 else (1.0 if t >= 1.0 else t)
+        t = t * t * (3.0 - 2.0 * t)   # smoothstep
+        slow_k = 1.0 - self.ACCEL_SLOW_DROP * a
+        fast_k = 1.0 + self.ACCEL_FAST_BOOST * a
+        return slow_k + (fast_k - slow_k) * t
+
     def _follow_pointer(self, fx, fy, prefix: str):
         """指针跟随 (fx, fy)（归一化画面坐标）：相对位移 * 增益，带平滑与死区。
 
@@ -1989,12 +2029,15 @@ class DynamicMouseController:
         首次调用只建立锚点不移动，避免进入/切换手势时指针跳一下。
         「手抖抑制」>0 时，原始指尖坐标先过中值去尖刺 + One Euro 自适应低通（PointerDenoiser）再进平滑链；
         =0 时完全绕过（与旧行为逐位一致）。滤镜状态挂在各 prefix 上，平滑锚点被清空时一并重置。
+        「指针加速」>0 时按手速再乘一个自适应系数（慢 = 精调、快 = 加速），见 _accel_factor()；=0 时与旧行为逐位一致。
         """
         smooth = getattr(self, prefix + "_smooth")
         if smooth is None:
             setattr(self, prefix + "_smooth", (fx, fy))
             setattr(self, prefix + "_applied", (fx, fy))
             self._jitter_filters[prefix] = None
+            if prefix in self._accel_t:
+                self._accel_t[prefix] = None
             return
         jit = float(getattr(self, "jitter", 0.0))
         if jit > 1e-6:
@@ -2021,8 +2064,9 @@ class DynamicMouseController:
         if dx == 0.0 and dy == 0.0:
             return
         setattr(self, prefix + "_applied", (ax + dx, ay + dy))
-        nx = self.x + dx * self.screen_w * self.gain
-        ny = self.y + dy * self.screen_h * self.gain
+        k = self._accel_factor(dx, dy, prefix)
+        nx = self.x + dx * self.screen_w * self.gain * k
+        ny = self.y + dy * self.screen_h * self.gain * k
         nx = max(0.0, min(float(self.screen_w - 1), nx))
         ny = max(0.0, min(float(self.screen_h - 1), ny))
         # self.x/y 保留浮点位置（sub-pixel 累积），避免低速移动时每帧 round 丢掉零头 → 走几帧跳一下
@@ -3016,6 +3060,7 @@ class DynamicMouseController:
             "gain": self.gain,
             "smooth": self.smooth,
             "deadzone": self.deadzone,
+            "accel": self.accel,
             "victory_thresholds": dict(self.victory_thresholds),
             "personal_tuning": self.adaptive_tuner.summary() if self.adaptive_tuner is not None else None,
             "action_log_size": len(self.action_log),
@@ -3961,6 +4006,7 @@ def run(args):
     eff_deadzone = _eff(getattr(args, "deadzone", None), "deadzone")
     eff_smooth = _eff(getattr(args, "smooth", None), "smooth")
     eff_jitter = _eff(getattr(args, "jitter", None), "jitter")
+    eff_accel = _eff(getattr(args, "accel", None), "accel")
     eff_swipe_min = _eff(getattr(args, "swipe_min", None), "swipe_min_dist")
     eff_swipe_steps = _eff(getattr(args, "swipe_steps", None), "swipe_steps")
     eff_swipe_repeat = _eff(getattr(args, "swipe_repeat", None), "swipe_repeat_s")
@@ -3977,6 +4023,7 @@ def run(args):
     controller = DynamicMouseController(
         backend, backend.screen_w, backend.screen_h,
         gain=eff_gain, deadzone=eff_deadzone, smooth=eff_smooth, jitter=eff_jitter,
+        accel=eff_accel,
         swipe_min_dist=eff_swipe_min, swipe_steps=eff_swipe_steps,
         swipe_repeat_s=eff_swipe_repeat,
     )
@@ -4751,6 +4798,8 @@ def build_arg_parser():
     p.add_argument("--deadzone", type=float, default=None, help="捏合移动防抖死区（默认读取设置文件，初始 0.0003）")
     p.add_argument("--smooth", type=float, default=None, help="捏合移动平滑系数（0~1，默认读取设置文件，初始 0.55）")
     p.add_argument("--jitter", type=float, default=None, help="手抖抑制强度（0~1，0=关闭；默认读取设置文件，初始 0.5）")
+    p.add_argument("--accel", type=float, default=None,
+                   help="指针速度自适应加速强度（0~1，0=关闭；手慢精调、手快加速；默认读取设置文件，初始 0.60）")
     p.add_argument("--swipe-min", type=float, default=None, help="滑动识别最小位移（单位画面高度，默认读取设置文件，初始 0.10）")
     p.add_argument("--swipe-steps", type=int, default=None, help="每次触发滚动的滚轮格数（默认读取设置文件，初始 3）")
     p.add_argument("--swipe-repeat", type=float, default=None,
