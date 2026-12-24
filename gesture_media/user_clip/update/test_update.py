@@ -155,7 +155,7 @@ def main():
               up.display_version("0.1.0") == "v0.1.0"
               and up.display_version("v1.2") == "v1.2")
         check("T1d", "当前源码版本与 version.py 一致",
-              up.get_current_version() == vmod.APP_VERSION == "0.0.3",
+              up.get_current_version() == vmod.APP_VERSION == "1.0.1",
               up.get_current_version())
         old_env = os.environ.get("QUICKFINGER_VERSION")
         try:

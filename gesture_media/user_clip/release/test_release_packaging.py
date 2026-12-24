@@ -136,10 +136,13 @@ def main():
     check("P3c", "安装向导图片存在且尺寸符合 Inno（左侧 164x314、右上 55x55）", ok_imgs)
 
     print("== P4 Release 更新说明 ==")
-    notes_path = os.path.join(REPO, "docs", "release-notes", "v0.0.4.md")
+    notes_path = os.path.join(REPO, "docs", "release-notes", "v1.0.1.md")
     notes = open(notes_path, encoding="utf-8").read() if os.path.exists(notes_path) else ""
-    check("P4a", "v0.0.4 Release 更新说明存在，包含模式内调节方式说明",
-          all(k in notes for k in ("音量", "亮度", "缩放", "拇指 + 食指捏合", "拉开", "松开立即停止")),
+    check("P4a", "v1.0.1 Release 更新说明存在，中英文均包含模式内调节方式说明",
+          all(k in notes for k in ("音量", "亮度", "缩放", "拇指 + 食指捏合", "拉开", "松开立即停止"))
+          and all(k in notes for k in ("Volume mode", "Brightness mode", "Zoom mode",
+                                       "pinch thumb + index finger", "spread them apart",
+                                       "release to stop immediately")),
           f"len={len(notes)}")
     wf_path = os.path.join(REPO, ".github", "workflows", "release.yml")
     wf = open(wf_path, encoding="utf-8").read() if os.path.exists(wf_path) else ""
