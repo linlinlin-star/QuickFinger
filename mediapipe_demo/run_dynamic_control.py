@@ -12,13 +12,16 @@
 
 3) 静态手势（只在动态手势空闲时生效；内置分类去抖 2 帧，竖中指/六手势用关键点几何自研）
    - 剪刀手 Victory   左键单击（同一保持期内不连点，冷却 0.35s）
-   - 我爱你 ILoveYou   右键单击（同样不连点，与剪刀手共用 0.35s 冷却）
+   - 我爱你 ILoveYou   右键单击（同样不连点，与剪刀手共用 0.35s 冷却）；食指+小指竖起且拇指外伸
+   - 摇滚 Rock_On     食指+小指竖起、拇指收拢 = Enter 回车（保持约 0.22 秒触发一次，一次保持只发一次）
    - 点赞 Thumb_Up     左键双击（带拇指伸直/四指蜷起几何校验，一次保持只双击一次）
    - 张开手掌 Open_Palm  按住设定时长（默认 3 秒）= Win+Tab（任务视图：展示后台所有窗口 / 任务）
    - 握拳 Closed_Fist   按住设定时长（默认 3 秒）= Win+D（显示桌面；再按一次恢复），两个动作时长可分别调整，长按期间 HUD 该行有进度条，满格触发一次
-   - 单指朝上 Pointing_Up  按住 1 秒 = 开启/退出“音量模式”。音量模式下鼠标指针/点击/滚动全部暂停，
-     先捏住拇指+食指激活，之后保持捏住=音量持续减、拉开拇指食指=音量持续加（不需要反复开合）；
-     再次长按单指朝上退出，避免与捏合移动鼠标冲突。
+   - 倒赞 Thumb_Down（竖起大拇指向下，几何校验）按住 1 秒 = 开启/退出“音量模式”。
+     音量模式下鼠标指针/点击/滚动全部暂停，先捏住拇指+食指激活，之后保持捏住=音量持续减、
+     拉开拇指食指=音量持续加（不需要反复开合）；再次长按倒赞退出，避免与捏合移动鼠标冲突。
+   - 食指指向 Pointing_Up（食指伸直、其余三指蜷起，几何自研）按指尖指向的方向映射方向键：
+     朝上/下/左/右 = 连续发送 ↑/↓/←/→ 方向键（保持方向连续触发，换方向即换键）。
    - 竖起中指 Middle_Up（内置分类没有该类，关键点几何自研）按住 1 秒 = 开启/退出“亮度模式”。
      亮度调节方式与音量完全一致：先捏住拇指+食指激活，保持捏住=亮度持续减、拉开=亮度持续加、
      中间距离停止；模式内鼠标手势全部暂停。亮度通过 WMI（优先活动显示器）或 DDC/CI 控制。
@@ -164,6 +167,13 @@ class DryRunBackend:
 
     def win_h(self):
         self.counts["win_h"] += 1
+
+    def arrow_key(self, direction: str):
+        if direction in ("up", "down", "left", "right"):
+            self.counts["arrow_" + direction] += 1
+
+    def enter_key(self):
+        self.counts["enter"] += 1
 
     def left_down(self):
         if not self.left_down_active:
@@ -562,6 +572,12 @@ class WinMouseBackend:
     VK_TAB = 0x09
     VK_D = 0x44
     VK_H = 0x48
+    VK_RETURN = 0x0D
+    VK_LEFT = 0x25
+    VK_UP = 0x26
+    VK_RIGHT = 0x27
+    VK_DOWN = 0x28
+    VK_ARROWS = {"left": VK_LEFT, "up": VK_UP, "right": VK_RIGHT, "down": VK_DOWN}
     VK_VOLUME_DOWN = 0xAE
     VK_VOLUME_UP = 0xAF
     KEYEVENTF_KEYUP = 0x0002
@@ -815,6 +831,29 @@ class WinMouseBackend:
         """Win+H：Windows 自带语音输入（语音键入）开/关。"""
         self._win_hotkey(self.VK_H, "win_h")
 
+    def arrow_key(self, direction: str):
+        """方向键（食指指向映射）：按下 + 抬起对应方向键，发给当前前台窗口。"""
+        if not self.takeover_enabled:
+            return
+        vk = self.VK_ARROWS.get(direction)
+        if vk is None:
+            return
+        self.user32.keybd_event(vk, 0, 0, None)
+        self.user32.keybd_event(vk, 0, self.KEYEVENTF_KEYUP, None)
+        self.counts["arrow_" + direction] += 1
+        if self.debug:
+            print(f"ARROWDBG dir={direction} {self._target_desc()}", flush=True)
+
+    def enter_key(self):
+        """Enter 回车键（摇滚手势 Rock：食指+小指竖起）：按下 + 抬起，发给当前前台窗口。"""
+        if not self.takeover_enabled:
+            return
+        self.user32.keybd_event(self.VK_RETURN, 0, 0, None)
+        self.user32.keybd_event(self.VK_RETURN, 0, self.KEYEVENTF_KEYUP, None)
+        self.counts["enter"] += 1
+        if self.debug:
+            print(f"ENTERDBG {self._target_desc()}", flush=True)
+
     def left_down(self):
         """左键按下（五指捏合按住 = 拖动选取）：一直保持到 left_up / cleanup。"""
         if not self.takeover_enabled:
@@ -977,9 +1016,9 @@ class DynamicMouseController:
     TWO_TRACK_IN_GRACE = False
 
     # ---- 静态手势（内置分类/自研几何）：只在动态手势空闲（stable/raw 都是 None）时生效 ----
-    # 剪刀手左键单击，我爱你手势（ILoveYou）右键单击，点赞 Thumb_Up 左键双击；
-    # 六手势（Six_Up，拇指+小指伸出）长按进/退缩放模式。
-    STATIC_CLICK = {"Victory": "left", "ILoveYou": "right", "Thumb_Up": "double"}
+    # 剪刀手左键单击，我爱你手势（ILoveYou）右键单击，摇滚 Rock（食指+小指竖起）Enter，
+    # 点赞 Thumb_Up 左键双击；六手势（Six_Up，拇指+小指伸出）长按进/退缩放模式。
+    STATIC_CLICK = {"Victory": "left", "ILoveYou": "right", "Thumb_Up": "double", "Rock": "enter"}
     # 点赞双击的几何校验：拇指伸直 + 其余四指蜷起 + 拇指尖与食指尖分开 + 拇指朝上。
     # 用“拇指长 / 四指最长”的相对比例判定，不依赖手心/手背朝向——实测手背朝镜头时
     # 拇指透视会变短（r4 可从 2.0 降到 1.2），绝对阈值会漏；相对比例仍稳定区分举拳/六/张开手掌。
@@ -993,6 +1032,48 @@ class DynamicMouseController:
     # 点赞必须连续保持 0.22s（同时动态层空闲）才双击：MediaPipe 在捏合/双指过渡帧会短暂
     # 误报 Thumb_Up；实机标定过渡误报只持续 1~3 帧（≤0.1s），0.22s 可过滤且保留手背快比手感。
     THUMB_UP_HOLD_S = 0.22
+    # 倒赞 Thumb_Down：几何与点赞完全同构，仅拇指指向设为朝下（图像坐标 y 增大方向）；
+    # 用于长按 1 秒进入/退出音量模式（手心/手背均可由几何识别）。
+    THUMB_DOWN_GATE_ENABLED = True
+    THUMB_DOWN_DIR_MIN = 0.15
+    # ---- 摇滚 Rock（食指+小指竖起，中指/无名指蜷起，拇指收拢）→ Enter 回车 ----
+    # 与“我爱你 ILoveYou”共用手型：食指+小指伸直、中指+无名指蜷起；
+    # 唯一区别是拇指：明显外伸 = ILoveYou（右键单击），拇指收拢/贴掌 = Rock（Enter）。
+    # 用 r8/r20 判定食指/小指伸直，max(r12,r16) 判定中指/无名指蜷起，
+    # 拇指外伸用 r4 + 拇指尖到中指根(tmid)/掌心(tcen) 距离判定；全部相对掌长，手心/手背通用。
+    ROCK_GATE_ENABLED = True
+    ROCK_R8_ON = 1.45
+    ROCK_R8_KEEP = 1.30
+    ROCK_R20_ON = 1.30
+    ROCK_R20_KEEP = 1.18
+    ROCK_FOLD_MAX_ON = 1.30         # max(r12, r16)：中指/无名指蜷起上限
+    ROCK_FOLD_MAX_KEEP = 1.42
+    ROCK_HOLD_S = 0.22              # 连续保持 0.22 秒触发一次 Enter（一次保持只发一次，松开再触发）
+    ILOVEYOU_GATE_ENABLED = True
+    ILOVEYOU_R8_ON = 1.45
+    ILOVEYOU_R8_KEEP = 1.30
+    ILOVEYOU_R20_ON = 1.30
+    ILOVEYOU_R20_KEEP = 1.18
+    ILOVEYOU_FOLD_MAX_ON = 1.30
+    ILOVEYOU_FOLD_MAX_KEEP = 1.42
+    ILOVEYOU_R4_MIN_ON = 1.00       # 拇指伸直：腕→拇指尖 / 掌长（样图 1.19）
+    ILOVEYOU_R4_MIN_KEEP = 0.94
+    ILOVEYOU_THUMB_TMID_ON = 0.46   # 拇指尖到中指根距离 / 掌长（样图 0.65；收拢时约 0.1~0.4）
+    ILOVEYOU_THUMB_TMID_KEEP = 0.40
+    ILOVEYOU_THUMB_TCEN_ON = 0.54   # 拇指尖到掌心距离 / 掌长（样图 0.74）
+    ILOVEYOU_THUMB_TCEN_KEEP = 0.48
+    # ---- 食指指向（食指伸直 + 其余三指蜷起，任意方向）→ 映射方向键 ----
+    # 内置分类只给 Pointing_Up（朝上），左右/朝下时标签为 None；用关键点几何统一识别，
+    # 食指 MCP5→指尖8 的向量方向决定映射：上/下/左/右，保持方向连续发方向键。
+    POINT_GATE_ENABLED = True
+    POINT_R8_ON = 1.40             # 食指伸直进入：腕→食指尖 / 掌长（样图 2.05）
+    POINT_R8_KEEP = 1.25
+    POINT_FOLD_MAX_ON = 1.25       # 中指/无名指/小指蜷起上限（三指 r12/r16/r20 最大值；样图 0.69）
+    POINT_FOLD_MAX_KEEP = 1.35
+    POINT_D48_MIN = 0.55           # 拇指-食指分开（排除捏合手型；样图 1.17）
+    POINT_DIR_MIN = 0.50           # 食指 MCP→指尖向量长度 / 掌长（样图 0.95，过短视为弯曲）
+    POINT_DIR_STABLE_FRAMES = 2    # 方向连续稳定帧数（防指向过渡抖动频繁换键）
+    POINT_ARROW_REPEAT_S = 0.18    # 同一方向连续发送方向键的间隔（秒）
     # ---- 四指语音输入（四指伸直 + 大拇指贴掌心，自研几何）----
     # 按住进入语音输入（Win+H 开关一次），保持手势期间不重复发送，松开后延迟关闭。
     # 标定：四指伸直时 r8/r12/r16/r20 都明显大于蜷指手势；大拇指贴掌时
@@ -1016,7 +1097,8 @@ class DynamicMouseController:
     # ---- 静态手势长按设定时长 → 系统快捷键（只在动态空闲时计时，松开/换手势即取消） ----
     #   张开手掌 Open_Palm  按住 OPEN_PALM_HOLD_S 秒（默认 3 秒）= Win+Tab（任务视图）
     #   握拳 Closed_Fist   按住 CLOSED_FIST_HOLD_S 秒（默认 3 秒）= Win+D（显示桌面；再按一次恢复窗口）
-    #   单指朝上 Pointing_Up 按住 1 秒 = 开启 / 退出音量模式（音量模式下指针/点击/滚动暂停）
+    #   倒赞 Thumb_Down 按住 1 秒 = 开启 / 退出音量模式（音量模式下指针/点击/滚动暂停）
+    #   食指指向 Pointing_Up = 指向哪个方向就连续发送对应方向键（↑ ↓ ← →）
     #   六手势 Six_Up（拇指+小指伸出）按住 1 秒 = 开启 / 退出缩放模式
     #   保持时间独立可调；None 表示回退到 STATIC_HOLD_S
     #   一次按住只触发一次（触发后继续按不会重复），必须松开/换手势后重新计时
@@ -1031,8 +1113,8 @@ class DynamicMouseController:
                       "color": SKY, "hold_attr": "OPEN_PALM_HOLD_S"},
         "Closed_Fist": {"action": "win_d", "hotkey": "Win+D", "cn": "显示桌面",
                         "color": LIME, "hold_attr": "CLOSED_FIST_HOLD_S"},
-        "Pointing_Up": {"action": "toggle_volume_mode", "hotkey": "长按1秒 进/退音量模式", "cn": "音量模式",
-                        "color": CYAN, "hold_attr": "VOLUME_MODE_HOLD_S"},
+        "Thumb_Down": {"action": "toggle_volume_mode", "hotkey": "长按1秒 进/退音量模式", "cn": "音量模式",
+                       "color": CYAN, "hold_attr": "VOLUME_MODE_HOLD_S"},
         "Middle_Up": {"action": "toggle_brightness_mode", "hotkey": "长按1秒 进/退亮度模式", "cn": "亮度模式",
                       "color": AMBER, "hold_attr": "BRIGHTNESS_MODE_HOLD_S"},
         "Six_Up": {"action": "toggle_zoom_mode", "hotkey": "长按1秒 进/退缩放模式", "cn": "缩放模式",
@@ -1116,7 +1198,7 @@ class DynamicMouseController:
     SWIPE_IDLE_EPS = 0.006
 
     # ---- 音量模式（与捏合移动鼠标完全分开，避免同一手势抢动作） ----
-    # 单指朝上 Pointing_Up 长按 VOLUME_MODE_HOLD_S 秒进入/退出；
+    # 倒赞 Thumb_Down 长按 VOLUME_MODE_HOLD_S 秒进入/退出音量模式（原 Pointing_Up 改为方向键映射）；
     # 进入后先捏住拇指+食指激活，之后保持捏住 = 音量持续减，拉开拇指食指 = 音量持续加；
     # 中间距离停止，不需要反复做开合动作。每格系统音量键约 2%。
     # 控制面板「音量变化速度」以倍数调整重复间隔：VOLUME_TICK_INTERVAL = BASE / 倍数（越大越快）。
@@ -1232,6 +1314,9 @@ class DynamicMouseController:
         self._click_done_gesture = None
         self._click_absent_since = None
         self._thumb_up_since = None     # 点赞连续满足（标签+几何+动态空闲）的起点
+        self._rock_since = None         # 摇滚 Rock 连续满足的起点（保持 ROCK_HOLD_S 才发 Enter）
+        self._rock_active = False       # 摇滚几何滞回状态
+        self._iloveyou_active = False   # 我爱你几何滞回状态
         # 静态手势长按计时（Open_Palm 3s=Win+Tab / Closed_Fist 3s=Win+D）
         self._hold_gesture = None           # 正在计时的长按手势（None=未在计时）
         self._hold_start = 0.0
@@ -1247,7 +1332,7 @@ class DynamicMouseController:
         self.last_zoom_direction = None
         self.last_zoom_time = -99.0
 
-        # 音量模式（Pointing_Up 长按开关；捏住/拉开拇指食指持续调音量）
+        # 音量模式（Thumb_Down 倒赞长按开关；捏住/拉开拇指食指持续调音量）
         self.volume_mode = False
         self._volume_armed = False
         self._volume_state = 0          # -1=捏住（音量-），+1=拉开（音量+），0=中间停止
@@ -1267,6 +1352,16 @@ class DynamicMouseController:
         self.zoom_mode = False
         self._six_up_active = False
         self._four_fingers_active = False
+
+        # 食指指向 → 方向键（Pointing_Up 手型按指尖方向映射 ↑ ↓ ← →）
+        self._pointing_active = False
+        self._point_dir_cand = None        # 候选方向（连续稳定 POINT_DIR_STABLE_FRAMES 帧才切换）
+        self._point_dir_count = 0
+        self._point_arrow_last_fire = -99.0
+        self.arrow_direction = None        # 当前生效/显示的方向：up/down/left/right/None
+        self.last_arrow_direction = None
+        self.last_arrow_time = -99.0
+        self.arrow_counts = collections.Counter()
 
         # 五指捏合拖动（左键按住）
         self._five_grace = 0                # 五指捏合中 raw 抖动的宽限帧数
@@ -1333,6 +1428,9 @@ class DynamicMouseController:
             self._voice_hold_since = None
             self._voice_absent_since = None
             self._thumb_up_since = None
+            self._rock_since = None
+            self._rock_active = False
+            self._iloveyou_active = False
             self._click_done_gesture = None
             self._click_absent_since = None
             self.static_gesture = "None"
@@ -1346,6 +1444,7 @@ class DynamicMouseController:
             self._two_grace = 0
             self._five_grace = 0
             self._reset_swipe_state()
+            self._reset_pointing_arrows()
             self._two_absent_since = None
             setter = getattr(self.backend, "set_takeover", None)
             if callable(setter):
@@ -1375,6 +1474,7 @@ class DynamicMouseController:
             self._two_grace = 0
             self._five_grace = 0
             self._reset_swipe_state()
+            self._reset_pointing_arrows()
             self.takeover_enabled = True
             self._toast("已恢复接管 · 手势控制已开启", CYAN, clock)
             self._log(clock, "takeover_on",
@@ -1532,6 +1632,14 @@ class DynamicMouseController:
         self._volume_state = 0
         self._volume_last_tick_time = None
 
+    def _reset_pointing_arrows(self):
+        """清空食指指向方向键的候选/连发状态（退出指向手势或切换模式时调用）。"""
+        self._pointing_active = False
+        self._point_dir_cand = None
+        self._point_dir_count = 0
+        self._point_arrow_last_fire = -99.0
+        self.arrow_direction = None
+
     def _reset_mode_gesture_states(self, clock, reason: str):
         """进入/退出音量、亮度或缩放模式时清掉指针/点击/滚动/缩放松开状态，保证模式内鼠标完全暂停。"""
         self._reset_volume_tracking()
@@ -1541,14 +1649,18 @@ class DynamicMouseController:
         self._click_done_gesture = None
         self._click_absent_since = None
         self._thumb_up_since = None
+        self._rock_since = None
+        self._rock_active = False
+        self._iloveyou_active = False
         self._stop_zoom(clock, reason)
         if self._drag_active:
             self._stop_drag(clock, reason)
         self._reset_swipe_state()
+        self._reset_pointing_arrows()
         self._two_absent_since = None
 
     def _toggle_volume_mode(self, clock):
-        """Pointing_Up 长按 1 秒：开启/退出音量模式。
+        """Thumb_Down 倒赞长按 1 秒：开启/退出音量模式。
 
         音量模式与捏合移动鼠标互斥：开启时先清掉指针捏合/拖动/滚动状态，
         模式内只在拇指+食指捏住后按 d48 开合调系统音量，不会移动鼠标指针。
@@ -1561,7 +1673,7 @@ class DynamicMouseController:
         if self.volume_mode:
             hint = ("捏住加音量 / 拉开减音量" if self.VOLUME_INVERT
                     else "捏住减音量 / 拉开加音量")
-            self._toast(f"音量模式已开启 · {hint} · 单指朝上退出", CYAN, clock)
+            self._toast(f"音量模式已开启 · {hint} · 倒赞退出", CYAN, clock)
             self._log(clock, "volume_mode_on", x=int(round(self.x)), y=int(round(self.y)))
         else:
             self._toast("音量模式已关闭 · 恢复鼠标手势控制", GRAY, clock)
@@ -2118,14 +2230,15 @@ class DynamicMouseController:
         self._four_fingers_active = bool(ok)
         return bool(ok)
 
-    def _thumb_up_geometry(self, lms, metrics, gesture: str = "Thumb_Up") -> bool:
-        """点赞 Thumb_Up 几何校验：拇指伸直、其余四指蜷起、拇指尖-食指分开、拇指朝上。
+    def _thumb_fist_shape(self, lms, metrics):
+        """点赞 Thumb_Up / 倒赞 Thumb_Down 共用的手型形状校验，返回拇指竖直方向 t_dy。
 
-        全部用相对距离与图像竖直方向判断，不依赖手心/手背朝向和内置分类标签；
-        手背朝镜头时 MediaPipe 经常漏检或把点赞判成别的标签，靠该几何仍能识别。
+        拇指伸直、其余四指蜷起、拇指尖与食指尖分开；方向仅由 t_dy 正负区分：
+        朝上 <= -THUMB_UP_DIR_MIN，朝下 >= +THUMB_DOWN_DIR_MIN。失败返回 None。
+        全部用相对距离与图像竖直方向判断，不依赖手心/手背朝向和内置分类标签。
         """
-        if not self.THUMB_UP_GATE_ENABLED or not lms or len(lms) < 21 or not metrics:
-            return False
+        if not lms or len(lms) < 21 or not metrics:
+            return None
         palm = max(float(metrics.get("palm", _dist2(lms[0], lms[9]))), 1e-6)
         r4 = _dist2(lms[0], lms[4]) / palm
         f4max = max(_dist2(lms[0], lms[k]) / palm for k in (8, 12, 16, 20))
@@ -2133,12 +2246,166 @@ class DynamicMouseController:
         t_len = max(_dist2(lms[0], lms[4]), 1e-6)
         t_dy = (float(lms[4][1]) - float(lms[0][1])) / t_len
         if r4 < self.THUMB_UP_R4_MIN or f4max > self.THUMB_UP_F4_MAX:
-            return False
+            return None
         if f4max > r4 * self.THUMB_UP_F4_RATIO_MAX:
-            return False
+            return None
         if d48 < self.THUMB_UP_D48_MIN or d48 < r4 * self.THUMB_UP_D48_RATIO_MIN:
+            return None
+        return t_dy
+
+    def _thumb_up_geometry(self, lms, metrics, gesture: str = "Thumb_Up") -> bool:
+        """点赞 Thumb_Up 几何校验：形状同 _thumb_fist_shape 且拇指朝上。"""
+        if not self.THUMB_UP_GATE_ENABLED:
             return False
-        return t_dy <= -self.THUMB_UP_DIR_MIN
+        t_dy = self._thumb_fist_shape(lms, metrics)
+        return t_dy is not None and t_dy <= -self.THUMB_UP_DIR_MIN
+
+    def _thumb_down_geometry(self, lms, metrics, gesture: str = "Thumb_Down") -> bool:
+        """倒赞 Thumb_Down 几何校验：形状同 _thumb_fist_shape 且拇指朝下（音量模式开关）。"""
+        if not self.THUMB_DOWN_GATE_ENABLED:
+            return False
+        t_dy = self._thumb_fist_shape(lms, metrics)
+        return t_dy is not None and t_dy >= self.THUMB_DOWN_DIR_MIN
+
+    def _pointing_direction(self, lms, metrics):
+        """食指指向方向：MCP5 → 指尖8 的各向同性向量，返回 up/down/left/right 或 None。"""
+        if not lms or len(lms) < 21:
+            return None
+        palm = max(float((metrics or {}).get("palm", _dist2(lms[0], lms[9]))), 1e-6)
+        asp = self.aspect if self.aspect > 1e-3 else 16.0 / 9.0
+        dx = (float(lms[8][0]) - float(lms[5][0])) * asp
+        dy = float(lms[8][1]) - float(lms[5][1])
+        if math.hypot(dx, dy) < self.POINT_DIR_MIN * palm:
+            return None
+        if abs(dx) >= abs(dy):
+            return "right" if dx > 0 else "left"
+        return "down" if dy > 0 else "up"
+
+    def _pointing_geometry(self, lms, metrics, allowed: bool = True) -> bool:
+        """食指指向手型几何：食指伸直、其余三指蜷起、与拇指分开；不限制方向。
+
+        内置分类只覆盖朝上的 Pointing_Up，左右/朝下用同一套关键点几何识别；
+        进入/保持两组阈值滞回，结果写入 _pointing_active。
+        """
+        ok = False
+        if (allowed and self.POINT_GATE_ENABLED and lms is not None
+                and len(lms) >= 21 and metrics):
+            r8 = float(metrics.get("r8", 0.0))
+            fold_max = max(float(metrics.get("r12", 0.0)),
+                           float(metrics.get("r16", 0.0)),
+                           float(metrics.get("r20", 0.0)))
+            d48 = float(metrics.get("d48", 0.0))
+            if self._pointing_active:
+                ok = (r8 >= self.POINT_R8_KEEP
+                      and fold_max <= self.POINT_FOLD_MAX_KEEP
+                      and d48 >= self.POINT_D48_MIN)
+            else:
+                ok = (r8 >= self.POINT_R8_ON
+                      and fold_max <= self.POINT_FOLD_MAX_ON
+                      and d48 >= self.POINT_D48_MIN)
+            if ok:
+                ok = self._pointing_direction(lms, metrics) is not None
+        self._pointing_active = bool(ok)
+        return bool(ok)
+
+    def _horns_vals(self, lms, metrics):
+        """摇滚 Rock / 我爱你 ILoveYou 共用手型指标：食指+小指伸直、中指+无名指蜷起。
+
+        返回 (r8, r20, fold_max, r4, tmid, tcen)，不满足基本形状返回 None；
+        r8/r20/r4 为腕到指尖/掌长，fold_max=max(r12,r16)，tmid=拇指尖到中指根/掌长，
+        tcen=拇指尖到掌心（腕+四个指根质心）/掌长，用于判断拇指是否明显外伸。
+        """
+        if not lms or len(lms) < 21 or not metrics:
+            return None
+        palm = max(float(metrics.get("palm", _dist2(lms[0], lms[9]))), 1e-6)
+        r8 = float(metrics.get("r8", _dist2(lms[0], lms[8]) / palm))
+        r20 = float(metrics.get("r20", _dist2(lms[0], lms[20]) / palm))
+        r12 = float(metrics.get("r12", _dist2(lms[0], lms[12]) / palm))
+        r16 = float(metrics.get("r16", _dist2(lms[0], lms[16]) / palm))
+        r4 = _dist2(lms[0], lms[4]) / palm
+        pts = (0, 5, 9, 13, 17)
+        cx = sum(float(lms[k][0]) for k in pts) / float(len(pts))
+        cy = sum(float(lms[k][1]) for k in pts) / float(len(pts))
+        tmid = _dist2(lms[4], lms[9]) / palm
+        tcen = _dist2(lms[4], (cx, cy)) / palm
+        return r8, r20, max(r12, r16), r4, tmid, tcen
+
+    def _horns_gestures(self, lms, metrics):
+        """判定 Rock（食指+小指竖起、拇指收拢→Enter）与 ILoveYou（拇指外伸→右键）。
+
+        两者共用食指/小指伸直 + 中指/无名指蜷起的手型；仅靠拇指是否明显外伸区分：
+        拇指外伸 = ILoveYou，拇指收拢 = Rock。返回 (rock_ok, iloveyou_ok)，互斥。
+        进入/保持用两组阈值滞回，结果写入 _rock_active / _iloveyou_active。
+        """
+        vals = self._horns_vals(lms, metrics)
+        rock_ok = False
+        il_ok = False
+        if vals:
+            r8, r20, fold_max, r4, tmid, tcen = vals
+            if self._iloveyou_active:
+                il_shape = (r8 >= self.ILOVEYOU_R8_KEEP
+                            and r20 >= self.ILOVEYOU_R20_KEEP
+                            and fold_max <= self.ILOVEYOU_FOLD_MAX_KEEP)
+                il_thumb = (r4 >= self.ILOVEYOU_R4_MIN_KEEP
+                            and (tmid >= self.ILOVEYOU_THUMB_TMID_KEEP
+                                 or tcen >= self.ILOVEYOU_THUMB_TCEN_KEEP))
+            else:
+                il_shape = (r8 >= self.ILOVEYOU_R8_ON
+                            and r20 >= self.ILOVEYOU_R20_ON
+                            and fold_max <= self.ILOVEYOU_FOLD_MAX_ON)
+                il_thumb = (r4 >= self.ILOVEYOU_R4_MIN_ON
+                            and (tmid >= self.ILOVEYOU_THUMB_TMID_ON
+                                 or tcen >= self.ILOVEYOU_THUMB_TCEN_ON))
+            if self.ILOVEYOU_GATE_ENABLED:
+                il_ok = bool(il_shape and il_thumb)
+            if self.ROCK_GATE_ENABLED:
+                if self._rock_active:
+                    rock_shape = (r8 >= self.ROCK_R8_KEEP
+                                  and r20 >= self.ROCK_R20_KEEP
+                                  and fold_max <= self.ROCK_FOLD_MAX_KEEP)
+                else:
+                    rock_shape = (r8 >= self.ROCK_R8_ON
+                                  and r20 >= self.ROCK_R20_ON
+                                  and fold_max <= self.ROCK_FOLD_MAX_ON)
+                # 拇指收拢（不满足外伸）：与 ILoveYou 严格互斥
+                rock_ok = bool(rock_shape and not il_thumb)
+            if il_ok:
+                rock_ok = False
+        self._iloveyou_active = bool(il_ok)
+        self._rock_active = bool(rock_ok)
+        return bool(rock_ok), bool(il_ok)
+
+    def _update_pointing_arrows(self, lms, metrics, clock, active: bool):
+        """食指保持指向 → 按指尖方向连续发送 ↑/↓/←/→；离开指向手势/切换模式立即停止。"""
+        if not active:
+            self._reset_pointing_arrows()
+            return
+        d = self._pointing_direction(lms, metrics)
+        if d is None:
+            self._reset_pointing_arrows()
+            return
+        if d == self._point_dir_cand:
+            self._point_dir_count += 1
+        else:
+            self._point_dir_cand = d
+            self._point_dir_count = 1
+        if self._point_dir_count < self.POINT_DIR_STABLE_FRAMES:
+            return
+        if self.arrow_direction != d:
+            self.arrow_direction = d
+            self._point_arrow_last_fire = -99.0
+            self._toast(f"方向键 {SWIPE_ARROWS.get(d, '')} · 食指指向", CYAN, clock)
+            self._log(clock, "pointing_direction", direction=d)
+        if (clock - self._point_arrow_last_fire) >= self.POINT_ARROW_REPEAT_S:
+            self._point_arrow_last_fire = clock
+            self.last_arrow_direction = d
+            self.last_arrow_time = clock
+            self.arrow_counts[d] += 1
+            sender = getattr(self.backend, "arrow_key", None)
+            if callable(sender):
+                sender(d)
+            self._log(clock, "arrow_key", direction=d,
+                      x=int(round(self.x)), y=int(round(self.y)))
 
     def _fire_static_click(self, click_btn: str, gesture: str, clock):
         """静态手势点击：Victory=左键单击，ILoveYou=右键单击，Thumb_Up=左键双击。"""
@@ -2157,6 +2424,14 @@ class DynamicMouseController:
             self.last_clicked_gesture = gesture
             self._toast("点赞 · 左键双击", MINT, clock)
             self._log(clock, "double_click", gesture=gesture,
+                      x=int(round(self.x)), y=int(round(self.y)))
+        elif click_btn == "enter":
+            self.backend.enter_key()
+            self.click_counts["enter"] += 1
+            self.last_click_time = clock
+            self.last_clicked_gesture = gesture
+            self._toast("摇滚手势 · Enter 回车", ORANGE, clock)
+            self._log(clock, "enter_key", gesture=gesture,
                       x=int(round(self.x)), y=int(round(self.y)))
         else:
             self.backend.left_click()
@@ -2255,9 +2530,10 @@ class DynamicMouseController:
         return max(0.0, min(1.0, (self.clock - self._hold_start) / duration))
 
     def _update_static(self, info, clock, allowed: bool):
-        """静态手势：标签 2 帧去抖（None 3 帧）；剪刀手左键单击，我爱你手势右键单击，点赞左键双击；
+        """静态手势：标签 2 帧去抖（None 3 帧）；剪刀手左键单击，我爱你手势右键单击，摇滚 Rock 发送 Enter，点赞左键双击；
         张开手掌（Open_Palm）按住 OPEN_PALM_HOLD_S 秒 = Win+Tab 展示后台任务，握拳（Closed_Fist）按住 CLOSED_FIST_HOLD_S 秒 = Win+D 显示桌面；
-        单指朝上（Pointing_Up）按住 VOLUME_MODE_HOLD_S 秒 = 开启/退出音量模式；
+        倒赞（Thumb_Down，自研几何）按住 VOLUME_MODE_HOLD_S 秒 = 开启/退出音量模式；
+        食指指向（Pointing_Up，自研几何，不限方向）保持 → 按指向映射 ↑/↓/←/→ 方向键；
         竖起中指（Middle_Up，自研几何）按住 BRIGHTNESS_MODE_HOLD_S 秒 = 开启/退出亮度模式；
         六手势（Six_Up，自研几何：拇指+小指伸出）按住 ZOOM_MODE_HOLD_S 秒 = 开启/退出缩放模式；
         四指伸直+拇指贴掌（Four_Fingers，自研几何）按住 FOUR_FINGERS_HOLD_S 秒 = 开启 Windows 语音输入（Win+H），
@@ -2272,6 +2548,11 @@ class DynamicMouseController:
         # 双指占位（allowed=False）下的点击豁免（见 VICTORY_TRUST_LABEL）。
         vic_geo = bool(self.VICTORY_GATE_ENABLED and self._victory_geometry(self.metrics))
         thumb_geo = bool(self._thumb_up_geometry(lms, self.metrics, g))
+        thumb_down_geo = bool(self._thumb_down_geometry(lms, self.metrics, g))
+        # 摇滚 Rock / 我爱你 ILoveYou：食指+小指竖起、中指+无名指蜷起；拇指收拢=Rock(Enter)，外伸=ILoveYou(右键)
+        rock_geo, il_geo = self._horns_gestures(lms, self.metrics)
+        # 食指指向：不限制方向（朝上/下/左/右都走同一套几何）；调节模式内不参与，避免抢占模式退出长按
+        point_geo = bool((not mode_active) and self._pointing_geometry(lms, self.metrics, allowed=allowed))
         four_geo = bool(self._four_fingers_geometry(lms, self.metrics))
         # 竖中指/六手势几何（自研）：内置分类没有这两个标签，命中时直接覆盖 eff；
         # 两者与剪刀手互斥（剪刀手要求食指伸直，竖中指要求食指蜷起，六手势要求食指+中指+无名指蜷起）。
@@ -2287,12 +2568,20 @@ class DynamicMouseController:
             except Exception:
                 pass
         v_geo = bool(vic_geo and g == "None")
-        # 点赞标签必须通过几何校验才算有效（避免分类残留/放松手型被当成点赞）；
-        # 手背朝镜头时内置标签可能漏成 None/Thumb_Down，只要几何明确是“点赞”就直接覆盖 eff。
-        g_eff = "None" if (g == "Thumb_Up" and self.THUMB_UP_GATE_ENABLED and not thumb_geo) else g
+        # 点赞/倒赞/Pointing_Up/ILoveYou 标签必须通过各自几何校验才算有效（避免分类残留/手型过渡误触发）；
+        # 手背朝镜头时内置标签可能漏成 None 或把 Rock 错判成 ILoveYou，只要几何明确就直接覆盖 eff。
+        g_eff = "None" if (
+            (g == "Thumb_Up" and self.THUMB_UP_GATE_ENABLED and not thumb_geo)
+            or (g == "Thumb_Down" and self.THUMB_DOWN_GATE_ENABLED and not thumb_down_geo)
+            or (g == "Pointing_Up" and self.POINT_GATE_ENABLED and not point_geo)
+            or (g == "ILoveYou" and self.ILOVEYOU_GATE_ENABLED and not il_geo)
+        ) else g
         eff = ("Four_Fingers" if (four_geo and not mode_active) else
                ("Six_Up" if six_geo else ("Middle_Up" if middle_geo else
-                ("Victory" if v_geo else ("Thumb_Up" if thumb_geo else g_eff)))))
+                ("Victory" if v_geo else ("Thumb_Up" if thumb_geo else
+                 ("Thumb_Down" if thumb_down_geo else
+                  ("Pointing_Up" if point_geo else
+                   ("Rock" if rock_geo else ("ILoveYou" if il_geo else g_eff)))))))))
         if eff == self._static_last_raw:
             self._static_raw_count += 1
         else:
@@ -2309,14 +2598,14 @@ class DynamicMouseController:
         # 一次按住只点一次，连续无手势证据 ≥ CLICK_REARM_S（松开/放下手）后才重新武装。
         click_btn = None if (self.volume_mode or self.brightness_mode or self.zoom_mode) else self.STATIC_CLICK.get(self.static_gesture)
         if click_btn:
-            if self.static_gesture == "Thumb_Up":
-                # 点赞双击只看几何（手心/手背都适用），不再要求内置分类必须给 Thumb_Up 标签
-                has_ev = thumb_geo
+            if self.static_gesture in ("Thumb_Up", "Rock", "ILoveYou"):
+                # 点赞/摇滚/我爱你都按几何证据判定（手心/手背、内置标签误判/漏检都适用）
+                has_ev = {"Thumb_Up": thumb_geo, "Rock": rock_geo, "ILoveYou": il_geo}[self.static_gesture]
             else:
                 has_ev = (g == self.static_gesture) or (
                     self.static_gesture == "Victory" and v_geo)
-            # 点赞确认：必须动态层空闲（allowed）下连续满足 THUMB_UP_HOLD_S 才允许触发；
-            # 双指/捏合松手瞬间的短暂 Thumb_Up 标签不累计，避免误双击。
+            # 点赞/摇滚确认：必须动态层空闲（allowed）下连续保持 THUMB_UP_HOLD_S / ROCK_HOLD_S；
+            # 双指/捏合松手瞬间的短暂误报不累计，避免误双击/误回车。
             thumb_ready = False
             if self.static_gesture == "Thumb_Up":
                 if has_ev and allowed:
@@ -2327,6 +2616,16 @@ class DynamicMouseController:
                     self._thumb_up_since = None
             else:
                 self._thumb_up_since = None
+            rock_ready = False
+            if self.static_gesture == "Rock":
+                if has_ev and allowed:
+                    if self._rock_since is None:
+                        self._rock_since = clock
+                    rock_ready = (clock - self._rock_since) >= self.ROCK_HOLD_S
+                else:
+                    self._rock_since = None
+            else:
+                self._rock_since = None
             if has_ev:
                 if (self._click_done_gesture == self.static_gesture
                         and self._click_absent_since is not None
@@ -2337,9 +2636,11 @@ class DynamicMouseController:
                 # （滚动保持/宽限期），也允许左键单击（见 VICTORY_TRUST_LABEL 注释里的日志标定）
                 trusted = bool(self.VICTORY_TRUST_LABEL and self.static_gesture == "Victory"
                                and g == "Victory" and vic_geo)
-                allow_fire = (trusted if click_btn != "double" else False) or allowed
+                allow_fire = (trusted if click_btn not in ("double", "enter") else False) or allowed
                 if click_btn == "double":
                     allow_fire = allow_fire and thumb_ready
+                elif click_btn == "enter":
+                    allow_fire = allow_fire and rock_ready
                 if (self._click_done_gesture != self.static_gesture and allow_fire
                         and clock - self.last_click_time >= self.CLICK_COOLDOWN_S):
                     self._fire_static_click(click_btn, self.static_gesture, clock)
@@ -2350,6 +2651,13 @@ class DynamicMouseController:
             self._click_done_gesture = None
             self._click_absent_since = None
             self._thumb_up_since = None
+            self._rock_since = None
+
+        # ---- 食指指向 → 映射方向键（保持方向连续发送；调节模式/动态手势占用/语音输入时不触发）----
+        pointing_ev = bool(point_geo and self.static_gesture == "Pointing_Up"
+                           and not mode_active and allowed
+                           and not self.voice_input_active)
+        self._update_pointing_arrows(lms, self.metrics, clock, pointing_ev)
 
         # ---- 四指伸直 + 拇指贴掌：按住开启 Windows 语音输入（Win+H），保持手势持续输入，松开停止 ----
         # 只在动态空闲（allowed）时开始计时；开启后若手势短暂抖动/丢帧，用 FOUR_FINGERS_RELEASE_S 容忍，
@@ -2376,11 +2684,11 @@ class DynamicMouseController:
                     self._stop_voice_input(clock, "released")
 
         # ---- 静态手势长按 → 系统快捷键 / 音量·亮度·缩放模式开关 ----
-        # 音量模式内只允许 Pointing_Up 长按退出；亮度模式内只允许 Middle_Up 长按退出；
+        # 音量模式内只允许 Thumb_Down 倒赞长按退出；亮度模式内只允许 Middle_Up 长按退出；
         # 缩放模式内只允许 Six_Up 长按退出；都不依赖 allowed（避免退出时被手型分类挡住）；
         # 正常模式下上述手势长按 1 秒进入对应模式，Open_Palm/Closed_Fist 长按保持原动作。
         if self.volume_mode:
-            hold_g = "Pointing_Up" if self.static_gesture == "Pointing_Up" else None
+            hold_g = "Thumb_Down" if self.static_gesture == "Thumb_Down" else None
         elif self.brightness_mode:
             hold_g = "Middle_Up" if self.static_gesture == "Middle_Up" else None
         elif self.zoom_mode:
@@ -2476,7 +2784,7 @@ class DynamicMouseController:
             self._two_absent_since = None
 
         # ---- 音量/亮度/缩放模式：与鼠标指针手势完全互斥 ----
-        # 音量模式只跟踪拇指+食指捏住/拉开调音量（Pointing_Up 长按退出）；
+        # 音量模式只跟踪拇指+食指捏住/拉开调音量（Thumb_Down 倒赞长按退出）；
         # 亮度模式用同一套捏住/拉开调亮度（Middle_Up 长按退出）；
         # 缩放模式用同一套捏住/拉开调缩放（Six_Up 长按退出）；
         # 模式内捏合移动鼠标、五指拖动、双指滚动、点击/缩放全部暂停。
@@ -2551,6 +2859,8 @@ class DynamicMouseController:
             "voice_input_active": bool(self.voice_input_active),
             "voice_input_counts": dict(self.voice_input_counts),
             "zoom_counts": dict(self.zoom_counts),
+            "arrow_counts": dict(self.arrow_counts),
+            "arrow_direction": self.arrow_direction,
             "volume_mode": bool(self.volume_mode),
             "volume_counts": dict(self.volume_counts),
             "brightness_mode": bool(self.brightness_mode),
@@ -2577,7 +2887,7 @@ class FallbackHandDetector:
     140~520px 时主通路检出率只有 22%（手背朝镜头+指尖朝下时 MediaPipe 手掌检测频繁漏检）；
     漏检帧会不断打断双指状态、清掉滑动原点，表现就是“向下滑不动”。
     做法：低阈值 IMAGE 识别器（0.15/0.15）+ 旋转帧（0°/180°/270°/90° 轮流优先）重检，
-    只接受几何判定为 two_finger、点赞 Thumb_Up、竖中指 Middle_Up、六手势 Six_Up、四指语音 Four_Fingers（以及调节模式内的 pinch）的结果 —— 低阈值
+    只接受几何判定为 two_finger、点赞 Thumb_Up、倒赞 Thumb_Down、摇滚 Rock、我爱你 ILoveYou、食指指向 Pointing_Up、竖中指 Middle_Up、六手势 Six_Up、四指语音 Four_Fingers（以及调节模式内的 pinch）的结果 —— 低阈值
     误检不会驱动鼠标指针或误触发静态手势。
     手背朝镜头时主通路可能一直漏检，所以无手空闲时也会低频探测（每 IDLE_PROBE_INTERVAL_S 秒一次、
     四个旋转角度全试）；一旦命中就进入常规连续回退窗口。
@@ -2605,6 +2915,10 @@ class FallbackHandDetector:
         self.middle_up_hits = 0 # 回退救回的竖中指帧数
         self.six_up_hits = 0    # 回退救回的六手势帧数
         self.thumb_up_hits = 0  # 回退救回的点赞（手背朝镜头）帧数
+        self.thumb_down_hits = 0  # 回退救回的倒赞（音量模式开关）帧数
+        self.pointing_hits = 0    # 回退救回的食指指向（方向键）帧数
+        self.rock_hits = 0        # 回退救回的摇滚手势（Enter）帧数
+        self.iloveyou_hits = 0    # 回退救回的我爱你手势（右键）帧数
         self.four_fingers_hits = 0  # 回退救回的四指语音输入手势帧数
         self.pinch_hits = 0     # 调节模式内回退救回的捏合帧数
 
@@ -2636,8 +2950,10 @@ class FallbackHandDetector:
 
     def detect(self, frame: np.ndarray, ts: int, max_tries: int | None = None,
                accept_pinch: bool = False):
-        """返回与 rs.parse_result 同结构的 info（仅 two_finger / Middle_Up / Six_Up / Four_Fingers / 模式内 pinch）或 None。"""
+        """返回与 rs.parse_result 同结构的 info（two_finger / Pinch 模式 / 倒赞音量开关 / 食指方向键 / Middle_Up / Six_Up / Four_Fingers）或 None。"""
         self.calls += 1
+        if frame is not None and getattr(frame, "shape", None) is not None and len(frame.shape) >= 2:
+            self._judge.set_frame_size(frame.shape[1], frame.shape[0])
         n = len(self.ROTATIONS)
         tries = self.FALLBACK_MAX_TRIES if max_tries is None else max(1, min(int(max_tries), n))
         order = [(self._pref + k) % n for k in range(tries)]
@@ -2656,6 +2972,10 @@ class FallbackHandDetector:
             is_two = (raw == "two_finger")
             is_pinch = bool(accept_pinch and raw == "pinch")
             is_thumb = False
+            is_thumb_down = False
+            is_rock = False
+            is_iloveyou = False
+            is_pointing = False
             is_middle = False
             is_six = False
             is_four = False
@@ -2665,21 +2985,33 @@ class FallbackHandDetector:
                 is_four = self._judge._four_fingers_geometry(mapped, metrics)
             if not is_two and not is_pinch and not is_four:
                 # 手背朝镜头时关键点位置略偏/内置标签会漏成 None 或 Thumb_Down：
-                # 先用纯几何判断点赞（拇指伸+四指蜷+拇指朝上），再判竖中指/六手势。
+                # 先用纯几何判断点赞/倒赞（拇指伸+四指蜷+拇指朝上/朝下），再判食指指向/竖中指/六手势。
                 is_thumb = self._judge._thumb_up_geometry(mapped, metrics)
-            if not is_two and not is_pinch and not is_four and not is_thumb:
-                # 手背朝镜头时关键点位置略偏，仍用与主通路相同的竖中指/六手势几何（带滞回）判定
-                is_middle = self._judge._middle_up_geometry(mapped, metrics, allowed=True)
-                if not is_middle:
-                    is_six = self._judge._six_up_geometry(mapped, metrics, allowed=True)
-                else:
-                    self._judge._six_up_active = False
+                if not is_thumb:
+                    is_thumb_down = self._judge._thumb_down_geometry(mapped, metrics)
+            if not is_two and not is_pinch and not is_four and not is_thumb and not is_thumb_down:
+                # 摇滚 Rock / 我爱你 ILoveYou：食指+小指竖起、拇指收拢/外伸
+                is_rock, is_iloveyou = self._judge._horns_gestures(mapped, metrics)
+            if not is_two and not is_pinch and not is_four and not is_thumb and not is_thumb_down \
+                    and not is_rock and not is_iloveyou:
+                # 食指指向（不限方向）→ 方向键；竖中指/六手势几何（带滞回）只在非指向时判定
+                is_pointing = self._judge._pointing_geometry(mapped, metrics, allowed=True)
+                if not is_pointing:
+                    is_middle = self._judge._middle_up_geometry(mapped, metrics, allowed=True)
+                    if not is_middle:
+                        is_six = self._judge._six_up_geometry(mapped, metrics, allowed=True)
+                    else:
+                        self._judge._six_up_active = False
             else:
                 self._judge._middle_up_active = False
                 self._judge._six_up_active = False
-            if not (is_two or is_middle or is_six or is_pinch or is_thumb or is_four):
+            if is_thumb or is_thumb_down:
+                self._judge._pointing_active = False
+            if not (is_two or is_middle or is_six or is_pinch or is_thumb
+                    or is_thumb_down or is_rock or is_iloveyou or is_pointing or is_four):
                 continue
-            hit = (idx, rot, mapped, res, raw, metrics, is_middle, is_six, is_pinch, is_thumb, is_four)
+            hit = (idx, rot, mapped, res, raw, metrics, is_middle, is_six, is_pinch,
+                   is_thumb, is_thumb_down, is_rock, is_iloveyou, is_pointing, is_four)
             break
         if hit is None:
             self._judge._middle_up_active = False
@@ -2687,7 +3019,7 @@ class FallbackHandDetector:
             # 都没命中：优先旋转往后挪一格，下次先试别的角度（不锁死在失败角度上）
             self._pref = (self._pref + 1) % n
             return None
-        idx, rot, mapped, res, raw, metrics, is_middle, is_six, is_pinch, is_thumb, is_four = hit
+        idx, rot, mapped, res, raw, metrics, is_middle, is_six, is_pinch, is_thumb, is_thumb_down, is_rock, is_iloveyou, is_pointing, is_four = hit
         self.hits += 1
         self._pref = idx
         g = res.gestures[0][0].category_name if (res.gestures and res.gestures[0]) else "None"
@@ -2702,6 +3034,24 @@ class FallbackHandDetector:
             gesture = "Thumb_Up"
             kind = "thumb_up"
             self.thumb_up_hits += 1
+        elif is_thumb_down:
+            # 回退已用几何确认是倒赞，给 Thumb_Down 标签（controller 仍会用几何复核+长按1秒进/退音量模式）
+            gesture = "Thumb_Down"
+            kind = "thumb_down"
+            self.thumb_down_hits += 1
+        elif is_pointing:
+            # gesture 留 None：controller._update_static 用 Pointing_Up 几何复核并按指向映射方向键
+            gesture = "None"
+            kind = "pointing"
+            self.pointing_hits += 1
+        elif is_rock:
+            gesture = "Rock"
+            kind = "rock"
+            self.rock_hits += 1
+        elif is_iloveyou:
+            gesture = "ILoveYou"
+            kind = "iloveyou"
+            self.iloveyou_hits += 1
         elif is_middle:
             # gesture 留 None：让 controller._update_static 用自己的几何复核，避免低阈值标签直接触发别的静态手势
             gesture = "None"
@@ -2725,6 +3075,10 @@ class FallbackHandDetector:
         return {"calls": self.calls, "inferences": self.inferences, "hits": self.hits,
                 "middle_up_hits": self.middle_up_hits, "six_up_hits": self.six_up_hits,
                 "thumb_up_hits": self.thumb_up_hits,
+                "thumb_down_hits": self.thumb_down_hits,
+                "rock_hits": self.rock_hits,
+                "iloveyou_hits": self.iloveyou_hits,
+                "pointing_hits": self.pointing_hits,
                 "four_fingers_hits": self.four_fingers_hits,
                 "pinch_hits": self.pinch_hits,
                 "idle_probe_interval_s": self.IDLE_PROBE_INTERVAL_S}
@@ -2841,19 +3195,19 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     px0 = w - int(18 * s) - panel_w
     py0 = int(96 * s)
     # 竖向预算：960x540 窗口（s=1）里面板从 py0=96 到画面底 540 只剩 444px：
-    # 动态 3 行（双行）+ 滚动图例 2×2 + 静态 9 行（含四指语音输入），
-    # 压缩标题/图例/静态行高后：36+3*41+20+2*16+22+9*20+24 = 437 → 底 533 < 540，不裁切
-    header_h = int(36 * s)
-    row_h = int(41 * s)
-    legend_title_h = int(20 * s)
-    legend_row_h = int(16 * s)
-    static_title_h = int(22 * s)
-    static_row_h = int(20 * s)
+    # 动态 3 行（双行）+ 滚动图例 2×2 + 静态 11 行（含四指语音 / 倒赞音量 / 食指指向 / 摇滚回车），
+    # 压缩标题/行高后：34+3*39+19+2*15+20+11*18+22 = 440 → 底 536 < 540，不裁切
+    header_h = int(34 * s)
+    row_h = int(39 * s)
+    legend_title_h = int(19 * s)
+    legend_row_h = int(15 * s)
+    static_title_h = int(20 * s)
+    static_row_h = int(18 * s)
     panel_h = (header_h + 3 * row_h + legend_title_h + 2 * legend_row_h
-               + static_title_h + 9 * static_row_h + int(24 * s))
+               + static_title_h + 11 * static_row_h + int(22 * s))
     d.rounded_rectangle([px0, py0, px0 + panel_w, py0 + panel_h], radius=int(14 * s),
                         fill=(8, 14, 22, 204), outline=(*CYAN, 190), width=max(1, int(2 * s)))
-    d.text((px0 + int(16 * s), py0 + int(9 * s)), "动态手势 · DYNAMIC",
+    d.text((px0 + int(16 * s), py0 + int(8 * s)), "动态手势 · DYNAMIC",
            font=rs.font(rs.FONT_BOLD, 18 * s), fill=(255, 255, 255, 255))
 
     volume_mode = bool(getattr(controller, "volume_mode", False))
@@ -2878,9 +3232,9 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     sw = stw + int(22 * s)
     sx1 = px0 + panel_w - int(10 * s)
     sx0 = sx1 - sw
-    d.rounded_rectangle([sx0, py0 + int(8 * s), sx1, py0 + int(36 * s)], radius=int(14 * s),
+    d.rounded_rectangle([sx0, py0 + int(7 * s), sx1, py0 + int(32 * s)], radius=int(13 * s),
                         fill=(20, 30, 44, 245), outline=(*status_color, 255), width=max(1, int(1.6 * s)))
-    d.text((sx0 + int(11 * s), py0 + int(12 * s)), status, font=sf,
+    d.text((sx0 + int(11 * s), py0 + int(10 * s)), status, font=sf,
            fill=(255, 235, 220, 255) if (control_enabled and not mode_active) else (228, 238, 248, 255))
 
     rows = [
@@ -2907,14 +3261,14 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
                                 radius=int(9 * s), fill=hl,
                                 outline=(*color, 255), width=max(1, int(1.6 * s)))
         dot_col = color if active else tuple(int(v * 0.68) for v in color)
-        cy = ry + int(16 * s)
+        cy = ry + int(15 * s)
         dx0 = px0 + int(18 * s)
         rr = max(3, int(4.5 * s))
         d.ellipse([dx0 - rr, cy - rr, dx0 + rr, cy + rr], fill=(*dot_col, 255))
-        d.text((px0 + int(31 * s), ry + int(3 * s)), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 14 * s),
+        d.text((px0 + int(31 * s), ry + int(2 * s)), name_cn,
+               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 13.5 * s),
                fill=(255, 255, 255, 255) if active else (212, 226, 240, 245))
-        d.text((px0 + int(31 * s), ry + int(21 * s)), desc,
+        d.text((px0 + int(31 * s), ry + int(20 * s)), desc,
                font=rs.font(rs.FONT_REG, 11.5 * s),
                fill=(*color, 250) if active else (150, 172, 194, 235))
 
@@ -2939,13 +3293,13 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
         if active:
             hl = tuple(int(round(8 + (color[j] - 8) * 0.26)) for j in range(3)) + (255,)
             d.rounded_rectangle([cx0 - int(4 * s), ry - int(1 * s),
-                                 cx0 + cell_w - int(2 * s), ry + legend_row_h - int(3 * s)],
+                                 cx0 + cell_w - int(2 * s), ry + legend_row_h - int(2 * s)],
                                 radius=int(6 * s), fill=hl,
                                 outline=(*color, 235), width=max(1, int(1.2 * s)))
         d.text((cx0, ry), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 11 * s),
+               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 10.5 * s),
                fill=(255, 255, 255, 255) if active else (*color, 230))
-        df = rs.font(rs.FONT_REG, 11 * s)
+        df = rs.font(rs.FONT_REG, 10.5 * s)
         dtw = d.textbbox((0, 0), desc, font=df)
         d.text((cx0 + cell_w - int(4 * s) - (dtw[2] - dtw[0]), ry), desc, font=df,
                fill=(255, 255, 255, 255) if active else (150, 172, 194, 235))
@@ -2955,16 +3309,18 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
            font=rs.font(rs.FONT_BOLD, 11.5 * s), fill=(150, 172, 194, 240))
     open_hold_s = controller.hold_duration_s("Open_Palm")
     fist_hold_s = controller.hold_duration_s("Closed_Fist")
-    vol_hold_s = controller.hold_duration_s("Pointing_Up")
+    vol_hold_s = controller.hold_duration_s("Thumb_Down")
     brt_hold_s = controller.hold_duration_s("Middle_Up")
     zoom_hold_s = controller.hold_duration_s("Six_Up")
     static_rows = [
         ("Thumb_Up", "点赞 Thumb_Up", "左键双击", MINT),
         ("Victory", "剪刀手 Victory", "左键单击", VIOLET),
         ("ILoveYou", "我爱你 ILoveYou", "右键单击", ROSE),
+        ("Rock", "摇滚 Rock", "Enter 回车", ORANGE),
         ("Open_Palm", "张开手掌 Open_Palm", f"按住 {open_hold_s:g} 秒 · 展示后台任务", SKY),
         ("Closed_Fist", "握拳 Closed_Fist", f"按住 {fist_hold_s:g} 秒 · 显示桌面", LIME),
-        ("Pointing_Up", "单指朝上 Pointing_Up", f"长按{vol_hold_s:g}秒 进/退音量", CYAN),
+        ("Thumb_Down", "倒赞 Thumb_Down", f"长按{vol_hold_s:g}秒 进/退音量", CYAN),
+        ("Pointing_Up", "食指指向 Pointing", "指向映射 ↑ ↓ ← →", CYAN),
         ("Middle_Up", "竖中指 Middle_Up", f"长按{brt_hold_s:g}秒 进/退亮度", AMBER),
         ("Six_Up", "六手势 Six_Up", f"长按{zoom_hold_s:g}秒 进/退缩放", MINT),
         ("Four_Fingers", "四指语音 Four", "按住 Win+H 语音输入", SKY),
@@ -2974,11 +3330,13 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     hold_prog = controller.hold_progress()
     for i, (key, name_cn, desc, color) in enumerate(static_rows):
         ry = sy0 + static_title_h + i * static_row_h
-        if key in ("Victory", "ILoveYou", "Thumb_Up"):
+        if key in ("Victory", "ILoveYou", "Thumb_Up", "Rock"):
             active = (st_g == key and controller.last_clicked_gesture == key
                       and (controller.clock - controller.last_click_time) <= 0.7)
-        elif key == "Pointing_Up":
+        elif key == "Thumb_Down":
             active = (hold_g == key) or volume_mode
+        elif key == "Pointing_Up":
+            active = (st_g == key)
         elif key == "Middle_Up":
             active = (hold_g == key) or brightness_mode
         elif key == "Six_Up":
@@ -2997,16 +3355,16 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
                                 radius=int(7 * s), fill=hl,
                                 outline=(*color, 255), width=max(1, int(1.6 * s)))
         dot_col = color if active else tuple(int(v * 0.68) for v in color)
-        cy = ry + int(10 * s)
+        cy = ry + int(9 * s)
         dx0 = px0 + int(18 * s)
-        rr = max(3, int(4.5 * s))
+        rr = max(3, int(4 * s))
         d.ellipse([dx0 - rr, cy - rr, dx0 + rr, cy + rr], fill=(*dot_col, 255))
-        d.text((px0 + int(31 * s), ry + int(2 * s)), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 12 * s),
+        d.text((px0 + int(31 * s), ry + int(1 * s)), name_cn,
+               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 11.5 * s),
                fill=(255, 255, 255, 255) if active else (212, 226, 240, 245))
-        df = rs.font(rs.FONT_REG, 10.5 * s)
+        df = rs.font(rs.FONT_REG, 10 * s)
         dtw = d.textbbox((0, 0), desc, font=df)
-        d.text((px0 + panel_w - int(12 * s) - (dtw[2] - dtw[0]), ry + int(3 * s)), desc, font=df,
+        d.text((px0 + panel_w - int(12 * s) - (dtw[2] - dtw[0]), ry + int(2 * s)), desc, font=df,
                fill=(*color, 250) if active else (150, 172, 194, 235))
         if key in controller.STATIC_HOLD and hold_g == key:
             # 长按计时进度条：沿该行底部从左往右填充，满格即触发
@@ -3035,7 +3393,7 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
                                  ry + static_row_h - int(1 * s)],
                                 radius=max(1, int(1.5 * s)), fill=(*color, 255))
 
-    hy = sy0 + static_title_h + 9 * static_row_h + int(2 * s)
+    hy = sy0 + static_title_h + 11 * static_row_h + int(2 * s)
     d.text((px0 + int(16 * s), hy), "滚轮 / 缩放发给指针所在窗口 · 别停在预览窗",
            font=rs.font(rs.FONT_REG, 11.5 * s), fill=(255, 190, 120, 245))
 
@@ -3059,7 +3417,7 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
         elif controller._volume_armed:
             big, sub = "音量模式", ("捏住加音量 / 拉开减音量" if vol_inv else "捏住减音量 / 拉开加音量")
         else:
-            big, sub = "音量模式", "先捏住食指+拇指 · 单指朝上退出"
+            big, sub = "音量模式", "先捏住食指+拇指 · 倒赞退出"
     elif brightness_mode:
         card_accent = AMBER
         brt_inv = bool(getattr(controller, "VOLUME_INVERT", False))
@@ -3107,6 +3465,19 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
         big, sub = ("五指捏合拖动", "左键按住中 · 移动拖动选取 · 松开结束") if controller._drag_active \
             else ("五指捏合", "Five-Finger Pinch · 左键按住中")
         card_accent = VIOLET
+    elif st_g == "Pointing_Up":
+        card_accent = CYAN
+        arrow_d = getattr(controller, "arrow_direction", None)
+        if arrow_d:
+            big, sub = f"方向键 {SWIPE_ARROWS.get(arrow_d, '')}", f"Pointing · 指向 {arrow_d.upper()} 连续发送"
+        else:
+            big, sub = "食指指向", "Pointing · 指向哪个方向就映射哪个键"
+    elif st_g == "Rock":
+        card_accent = ORANGE
+        if click_recent and controller.last_clicked_gesture == "Rock":
+            big, sub = "Enter 回车", "Rock · 摇滚手势（食指 + 小指）"
+        else:
+            big, sub = "摇滚手势", "Rock · 保持片刻发送 Enter"
     elif controller._hold_gesture:
         # 静态手势长按设定时长计时中 / 已触发（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面）
         hs = controller.STATIC_HOLD[controller._hold_gesture]
@@ -3169,9 +3540,15 @@ PREVIEW_TITLE = "QuickFinger"
 CAPSULE_HOLD_INFO = {
     "Open_Palm": ("open_palm", "任务视图"),
     "Closed_Fist": ("closed_fist", "显示桌面"),
-    "Pointing_Up": ("pointing_up", "音量模式"),
+    "Thumb_Down": ("thumb_down", "音量模式"),
     "Middle_Up": ("middle_up", "亮度模式"),
     "Six_Up": ("six_up", "缩放模式"),
+}
+CAPSULE_POINTING_INFO = {
+    "up": ("pointing_up", "方向键 ↑"),
+    "down": ("pointing_down", "方向键 ↓"),
+    "left": ("pointing_left", "方向键 ←"),
+    "right": ("pointing_right", "方向键 →"),
 }
 CAPSULE_SWIPE_TEXT = {
     "up": "向上滚动",
@@ -3183,9 +3560,10 @@ CAPSULE_STATIC_INFO = {
     "Thumb_Up": ("thumb_up", "左键双击"),
     "Victory": ("victory", "左键单击"),
     "ILoveYou": ("iloveyou", "右键单击"),
+    "Rock": ("rock", "Enter 回车"),
     "Open_Palm": ("open_palm", "任务视图"),
     "Closed_Fist": ("closed_fist", "显示桌面"),
-    "Pointing_Up": ("pointing_up", "音量模式"),
+    "Thumb_Down": ("thumb_down", "倒赞"),
     "Middle_Up": ("middle_up", "亮度模式"),
     "Six_Up": ("six_up", "缩放模式"),
     "Four_Fingers": ("four_fingers", "语音输入"),
@@ -3202,7 +3580,7 @@ def capsule_display_state(controller):
     volume_mode = bool(getattr(controller, "volume_mode", False))
     if volume_mode:
         hold_g = getattr(controller, "_hold_gesture", None)
-        if hold_g == "Pointing_Up":
+        if hold_g == "Thumb_Down":
             if getattr(controller, "_hold_fired", False):
                 return ("volume", "关闭音量模式", 1.0)
             try:
@@ -3289,6 +3667,10 @@ def capsule_display_state(controller):
         return (icon_key, text, max(0.0, min(1.0, progress)))
 
     sg = getattr(controller, "static_gesture", "None")
+    if sg == "Pointing_Up":
+        arrow_d = getattr(controller, "arrow_direction", None)
+        icon_key, text = CAPSULE_POINTING_INFO.get(arrow_d, ("pointing_up", "食指指向"))
+        return (icon_key, text, None)
     if sg in CAPSULE_STATIC_INFO:
         icon_key, text = CAPSULE_STATIC_INFO[sg]
         return (icon_key, text, None)
@@ -4054,7 +4436,7 @@ def run(args):
 
 
 def build_arg_parser():
-    p = argparse.ArgumentParser(description="MediaPipe 手势操控鼠标（捏合移动 + 双指四向滑动 + 五指捏合拖动/左键 + 点赞/倒赞放大缩小 + 剪刀手左键单击 + 我爱你手势右键单击 + 张开手掌按住设定时长 Win+Tab + 握拳按住设定时长 Win+D）")
+    p = argparse.ArgumentParser(description="MediaPipe 手势操控鼠标（捏合移动 + 双指四向滑动 + 五指捏合拖动/左键 + 点赞双击/倒赞音量/食指方向键 + 剪刀手左键单击 + 我爱你手势右键单击 + 张开手掌按住设定时长 Win+Tab + 握拳按住设定时长 Win+D）")
     p.add_argument("--source", default="0", help="摄像头编号（如 0）或视频文件路径")
     p.add_argument("--model", default=os.path.join("assets", "gesture_recognizer.task"))
     p.add_argument("--max-width", type=int, default=960, help="输入帧最大宽度（默认 960）")
