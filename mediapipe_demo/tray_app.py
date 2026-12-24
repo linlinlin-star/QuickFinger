@@ -426,7 +426,7 @@ class TrayApp:
             if control_on:
                 status = "QuickFinger · 接管中"
             elif toggleable:
-                status = "QuickFinger · 已取消接管"
+                status = "QuickFinger · 已取消接管（摄像头已关）"
             else:
                 status = "QuickFinger · 模拟模式"
             u.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status)

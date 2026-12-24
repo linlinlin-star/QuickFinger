@@ -1483,8 +1483,9 @@ class DynamicMouseController:
         """运行时取消 / 恢复系统接管（托盘右键“取消接管 / 恢复接管”）。
 
         取消接管：先停止语音输入（发 Win+H 关闭）、结束调节模式、抬起左键，再让后端拦截所有
-        系统注入；摄像头识别与预览继续运行，但不再移动鼠标 / 点击 / 滚动 / 发快捷键。
-        恢复接管：重新开启后端注入，并把控制器位置同步回当前真实光标，避免指针跳变。
+        系统注入；主循环随后释放摄像头并停止采集/推理（见 run() 的暂停分支），不再移动鼠标 /
+        点击 / 滚动 / 发快捷键。恢复接管：重新打开摄像头，开启后端注入，并把控制器位置同步回
+        当前真实光标，避免指针跳变。
         """
         enabled = bool(enabled)
         if enabled == self.takeover_enabled:
@@ -2857,7 +2858,7 @@ class DynamicMouseController:
         lms = info["landmarks"] if info else None
         raw_pose, metrics = self.detect_pose(lms)
         self.metrics = metrics
-        # 已取消接管：只保留预览识别，不驱动任何鼠标/键盘/调节模式动作
+        # 已取消接管（保底分支；摄像头模式下主循环已释放摄像头并停止推理）：不驱动任何鼠标/键盘/调节模式动作
         if not self.takeover_enabled:
             self.raw_pose = "None"
             self.stable_pose = "None"
@@ -3888,22 +3889,61 @@ def _position_windows(preview_visible: bool, panel_visible: bool,
         _pin_window_topmost(PANEL_TITLE)
 
 
+def _make_paused_frame(base_bgr):
+    """取消接管后预览窗的静态占位画面（摄像头已释放，不再刷新）。"""
+    if base_bgr is None:
+        img = np.zeros((540, 960, 3), dtype=np.uint8)
+        img[:, :] = (18, 16, 14)
+    else:
+        img = base_bgr.copy()
+        img = (img.astype(np.float32) * 0.28).astype(np.uint8)   # 压暗
+    h, w = img.shape[:2]
+    s = min(w / 960.0, h / 540.0)
+    pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA")
+    ov = Image.new("RGBA", pil.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    bw, bh = int(560 * s), int(150 * s)
+    x0, y0 = (w - bw) // 2, (h - bh) // 2
+    d.rounded_rectangle([x0, y0, x0 + bw, y0 + bh], radius=int(18 * s),
+                        fill=(8, 14, 22, 224), outline=(*GRAY, 220), width=max(1, int(2 * s)))
+    d.text((x0 + int(34 * s), y0 + int(26 * s)), "已取消接管 · 摄像头已关闭",
+           font=rs.font(rs.FONT_BOLD, 28 * s), fill=(255, 255, 255, 255))
+    d.text((x0 + int(35 * s), y0 + int(78 * s)), "已释放摄像头与识别，不再采集画面、不再进行手势推理。",
+           font=rs.font(rs.FONT_REG, 15 * s), fill=(176, 200, 220, 255))
+    d.text((x0 + int(35 * s), y0 + int(104 * s)), "右键托盘图标 →「恢复接管」即可重新开启。",
+           font=rs.font(rs.FONT_REG, 15 * s), fill=(176, 200, 220, 255))
+    out = Image.alpha_composite(pil, ov).convert("RGB")
+    return cv2.cvtColor(np.array(out), cv2.COLOR_RGB2BGR)
+
+
 def run(args):
     src = args.source
     is_camera = src.isdigit()
+
+    def _open_camera():
+        """打开摄像头（1280x720）；失败返回 None。取消接管后再恢复接管时复用同一入口。"""
+        c = cv2.VideoCapture(int(src))
+        if not c.isOpened():
+            c.release()
+            c = cv2.VideoCapture(int(src), cv2.CAP_DSHOW)
+        c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        if not c.isOpened():
+            c.release()
+            return None
+        return c
+
     if is_camera:
-        cap = cv2.VideoCapture(int(src))
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(int(src), cv2.CAP_DSHOW)
+        cap = _open_camera()
+        if cap is None:
+            raise RuntimeError(f"无法打开输入源：{src}")
         src_fps = 30.0
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     else:
         cap = cv2.VideoCapture(src)
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         if src_fps <= 1 or src_fps > 240:
             src_fps = 30.0
-    if not cap.isOpened():
+    if cap is None:
         raise RuntimeError(f"无法打开输入源：{src}")
 
     # 加载持久化用户设置（控制面板滑块/开关），优先级：显式 CLI > 设置文件 > 默认值
@@ -4082,6 +4122,8 @@ def run(args):
     last_wall = time.perf_counter()
     start = time.perf_counter()
     latest_info = None
+    last_frame_bgr = None      # 最近一帧画面：取消接管时用来生成预览窗的“已关闭”占位图
+    paused_frame = None        # 取消接管期间预览窗显示的静态占位帧（恢复接管时清空）
 
     print(f"DYNAMIC CONTROL | source={src} | control={'ON' if control_live else 'DRY-RUN'} | "
           f"screen={backend.screen_w}x{backend.screen_h} | fps={out_fps:.1f} | "
@@ -4199,6 +4241,51 @@ def run(args):
                             print("CONTROL-> 切换接管失败：", exc, flush=True)
                             continue
                         control_live = want_control
+                        if not control_live:
+                            # 取消接管：直接释放摄像头，主循环进入低占空比等待（不采集、不推理，省电省 CPU）
+                            if is_camera and cap is not None:
+                                try:
+                                    cap.release()
+                                except Exception:
+                                    pass
+                                cap = None
+                                with state.cond:
+                                    state.results_by_ts.clear()
+                                    state.sent_at.clear()
+                                    state.latest = None
+                                last_hand_wall = -1e9
+                                last_fallback_probe_wall = -1e9
+                                if paused_frame is None:
+                                    paused_frame = _make_paused_frame(last_frame_bgr)
+                                print("CAMERA -> 已释放摄像头（取消接管期间不采集、不推理）", flush=True)
+                        else:
+                            # 恢复接管：重新打开摄像头并清掉暂停期间残留的异步结果
+                            if is_camera and cap is None:
+                                new_cap = _open_camera()
+                                if new_cap is None:
+                                    # 摄像头打不开：回滚到取消接管状态，避免在无画面的情况下“假接管”
+                                    try:
+                                        controller.set_takeover(False, controller.clock)
+                                    except Exception:
+                                        pass
+                                    control_live = False
+                                    if panel is not None:
+                                        panel.control_enabled = False
+                                        panel._force_render = True
+                                    if tray_state is not None:
+                                        tray_state.set_control_enabled(False)
+                                    print("CAMERA -> 恢复接管失败：无法重新打开摄像头", flush=True)
+                                    continue
+                                cap = new_cap
+                                with state.cond:
+                                    state.results_by_ts.clear()
+                                    state.sent_at.clear()
+                                    state.latest = None
+                                last_wall = time.perf_counter()
+                                fps_ema = src_fps
+                                last_latency = 0.0
+                                paused_frame = None
+                                print("CAMERA -> 已重新打开摄像头，恢复采集与识别", flush=True)
                         if panel is not None:
                             panel.control_enabled = control_live
                             panel._force_render = True
@@ -4222,6 +4309,75 @@ def run(args):
             if updater is not None and updater.consume_restart_request():
                 break
 
+            # ---- 已取消接管（摄像头模式）：摄像头已释放，不采集、不推理，低占空比等待 ----
+            # 只轮询托盘动作（上面已处理）与窗口事件；恢复接管时重新打开摄像头再回到正常循环。
+            if is_camera and args.control and not control_live:
+                if show:
+                    if preview_visible and paused_frame is not None:
+                        cv2.imshow(PREVIEW_TITLE, paused_frame)
+                        preview_window_live = True
+                        if not preview_icon_applied:
+                            preview_icon_applied = apply_window_icon(PREVIEW_TITLE, APP_ICON_PATH)
+                    if panel is not None and panel_visible:
+                        cv2.imshow(PANEL_TITLE, panel.render())
+                        panel_window_live = True
+                        panel_render_frames += 1
+                        if not panel_icon_applied:
+                            panel_icon_applied = apply_window_icon(PANEL_TITLE, APP_ICON_PATH)
+                    active_windows = bool(preview_visible or (panel is not None and panel_visible))
+                    key = 0xFF
+                    if active_windows:
+                        if needs_position:
+                            sw, sh = get_screen_size()
+                            pw = int(out_size[0]) if out_size else args.max_width
+                            _position_windows(preview_visible, panel is not None and panel_visible,
+                                              pw, sw, sh)
+                            needs_position = False
+                            preview_pinned = bool(preview_visible)
+                            panel_pinned = bool(panel is not None and panel_visible)
+                        else:
+                            if preview_visible and not preview_pinned:
+                                _pin_preview_topmost()
+                                preview_pinned = True
+                            if panel is not None and panel_visible and not panel_pinned:
+                                _pin_window_topmost(PANEL_TITLE)
+                                panel_pinned = True
+                        key = cv2.waitKey(30) & 0xFF
+                    else:
+                        time.sleep(0.05)
+                    if key in (ord("q"), 27):
+                        break
+                    if key in (ord("c"), ord("C")) and panel is not None:
+                        panel_visible = not panel_visible
+                        if panel_visible:
+                            try:
+                                panel.open_window()
+                                panel.render(force=True)
+                                panel_pinned = False
+                                panel_window_live = False
+                                panel_icon_applied = False
+                                needs_position = True
+                            except Exception as exc:
+                                print("PANEL  -> 显示失败：", exc)
+                                panel_visible = False
+                                panel_window_live = False
+                                panel_icon_applied = False
+                        else:
+                            try:
+                                cv2.destroyWindow(PANEL_TITLE)
+                            except Exception:
+                                pass
+                            panel_pinned = False
+                            panel_window_live = False
+                            panel_icon_applied = False
+                        if tray_state is not None:
+                            tray_state.set_panel_visible(panel_visible)
+                else:
+                    time.sleep(0.05)
+                if is_camera and args.duration and (time.perf_counter() - start) >= args.duration:
+                    break
+                continue
+
             ok, frame = cap.read()
             if not ok:
                 break
@@ -4234,6 +4390,7 @@ def run(args):
             if frame_idx == 0:
                 out_size = (frame.shape[1], frame.shape[0])
             controller.set_frame_size(frame.shape[1], frame.shape[0])
+            last_frame_bgr = frame
 
             now = time.perf_counter()
             dt_wall = now - last_wall
@@ -4500,7 +4657,8 @@ def run(args):
         except Exception:
             pass
         backend.cleanup()
-        cap.release()
+        if cap is not None:
+            cap.release()
         if writer is not None:
             writer.release()
         if show:
