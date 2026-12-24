@@ -1271,6 +1271,9 @@ class DynamicMouseController:
         # 去抖后的稳定状态："None" / "pinch" / "two_finger"
         self._last_raw = "None"
         self._raw_count = 0
+        # 退出捏合的“硬判据”计数：stable==pinch 且 raw!=pinch 且 d48_iso>=PINCH_RATIO_OFF（指尖已分开）
+        # 的连续帧数（None/two_finger 怎样交替都累计；d48_iso 仍小的抖动不计数）
+        self._pinch_out_count = 0
         self.stable_pose = "None"
         self.raw_pose = "None"
         self.metrics = None
@@ -1441,6 +1444,7 @@ class DynamicMouseController:
             self.raw_pose = "None"
             self._last_raw = "None"
             self._raw_count = 0
+            self._pinch_out_count = 0
             self._two_grace = 0
             self._five_grace = 0
             self._reset_swipe_state()
@@ -1471,6 +1475,7 @@ class DynamicMouseController:
             self._drag_applied = None
             self._last_raw = "None"
             self._raw_count = 0
+            self._pinch_out_count = 0
             self._two_grace = 0
             self._five_grace = 0
             self._reset_swipe_state()
@@ -1493,13 +1498,21 @@ class DynamicMouseController:
         r16 = _dist2(lms[0], lms[16]) / palm
         r20 = _dist2(lms[0], lms[20]) / palm
         d48 = _dist2(lms[4], lms[8]) / palm
+        # 捏合判据用的各向同性指尖距离（x 轴先乘画面宽高比，与五指捏合 _id 一致）：
+        # d48 是归一化坐标（x/画面宽、y/画面高），16:9 摄像头下拇指-食指横向分开会被压缩成
+        # 真实比例的 9/16，视觉上已明显分开时 d48 仍可能 < PINCH_RATIO_OFF 被继续判捏合。
+        asp_iso = self.aspect if self.aspect > 1e-3 else 16.0 / 9.0
+        palm_iso = math.hypot((lms[0][0] - lms[9][0]) * asp_iso, lms[0][1] - lms[9][1])
+        d48_iso = math.hypot((lms[4][0] - lms[8][0]) * asp_iso,
+                             lms[4][1] - lms[8][1]) / max(palm_iso, 1e-6)
         sep = _dist2(lms[8], lms[12]) / palm
         mcp_sep = _dist2(lms[5], lms[9]) / palm
         sep_ratio = sep / max(mcp_sep, 1e-5)
         # 无名指/小指里离腕更近的那根，相对中指指尖的距离（张开手掌≈1.0，双指并拢≈0.5）
         ring_ratio = min(r16, r20) / max(r12, 1e-6)
         metrics = {"palm": palm, "r4": r4, "r8": r8, "r12": r12, "r16": r16, "r20": r20,
-                   "d48": d48, "sep": sep, "sep_ratio": sep_ratio, "ring_ratio": ring_ratio}
+                   "d48": d48, "d48_iso": d48_iso, "sep": sep,
+                   "sep_ratio": sep_ratio, "ring_ratio": ring_ratio}
 
         # 0) 五指捏合（拇指+其余四指指尖全部聚拢）：内置分类没有这一类，纯关键点几何。
         #    排在“捏合”之前：五指聚拢时拇指+食指必然靠拢，不先判出来会被当成捏合去移动指针。
@@ -1541,13 +1554,15 @@ class DynamicMouseController:
 
         # 1) 拇指+食指捏合，但先排除“食指+中指明显伸直并拢”的双指手势，以及“五指聚拢”手型：
         #    做双指滚动时拇指常会靠近/碰到食指，若只看 d48 会被误判成捏合去移动鼠标。
+        #    进入仍用原 d48（标定不变，避免竖屏/手横放等姿态新蹭出 pinch 误判）；
+        #    松开（保持期）改用各向同性 d48_iso：拇指-食指横向分开不再被 16:9 压缩，分开即退。
         r8_r12_ratio = r8 / max(r12, 1e-6)
         two_strong = (r8 > self.TWO_STRONG_REACH and r12 > self.TWO_STRONG_REACH
                       and sep_ratio < self.TWO_STRONG_SEP
                       and 0.60 <= r8_r12_ratio <= 1.60
                       and (ring_ratio < self.TWO_RING_RATIO or r12 > self.TWO_STRONG_MID))
         if self.stable_pose == "pinch":
-            pinch = (d48 < self.PINCH_RATIO_OFF and r8 > self.PINCH_REACH_OFF
+            pinch = (d48_iso < self.PINCH_RATIO_OFF and r8 > self.PINCH_REACH_OFF
                      and not two_strong and not gathered)
         else:
             pinch = (d48 < self.PINCH_RATIO_ON and r8 > self.PINCH_REACH_ON
@@ -2751,12 +2766,25 @@ class DynamicMouseController:
         else:
             self._last_raw = raw_pose
             self._raw_count = 1
+        # 退出捏合“硬判据”二值去抖：松开时指尖已分开（d48_iso ≥ PINCH_RATIO_OFF）但关键点
+        # 在阈值边缘抖动，raw 会在 None / two_finger 间逐帧跳变，按精确标签计数永远凑不齐连续 2 帧
+        # 同标签，stable 会卡在 pinch（手指已分开却仍显示“捏合 · 控制鼠标移动”）。
+        # 这里只看“指尖是否已分开”累计：连续 2 帧分开即退；d48_iso 仍小的抖动（如 two_strong
+        # 误触发导致 raw=two_finger）不计数，保持原来的标签去抖，不打断真捏合。
+        cur_iso = float(metrics.get("d48_iso", 0.0)) if metrics else 0.0
+        if (self.stable_pose == "pinch" and raw_pose != "pinch"
+                and cur_iso >= self.PINCH_RATIO_OFF):
+            self._pinch_out_count += 1
+        else:
+            self._pinch_out_count = 0
+        pinch_exit = (self.stable_pose == "pinch" and raw_pose != "pinch"
+                      and self._pinch_out_count >= 2)
         if raw_pose == "two_finger":
             self._two_grace = 0
         if raw_pose == "five_pinch":
             self._five_grace = 0
         need_raw = self.TWO_ENTER_FRAMES if raw_pose == "two_finger" else 2
-        if self._raw_count >= need_raw and self.stable_pose != raw_pose:
+        if pinch_exit or (self._raw_count >= need_raw and self.stable_pose != raw_pose):
             # 手仍在画面内、只是分类短暂抖动（运动模糊/阈值边缘）时，双指状态保留最多 8 帧；
             # 手离开画面（lms 为空）或变成捏合手型时不宽限，避免状态残留
             if (self.stable_pose == "two_finger" and raw_pose == "None"
@@ -2769,13 +2797,16 @@ class DynamicMouseController:
                 self._five_grace += 1
             else:
                 prev = self.stable_pose
-                self.stable_pose = raw_pose
-                if raw_pose != "two_finger":
+                # 退出捏合：连续 2 帧非捏合即退；若当前 raw 还没攒够进入去抖帧数（如 two_finger 要 3 帧），
+                # 先落到 None，等它攒够后再按正常流程进入
+                new_pose = raw_pose if (not pinch_exit or self._raw_count >= need_raw) else "None"
+                self.stable_pose = new_pose
+                if new_pose != "two_finger":
                     self._two_grace = 0
-                if raw_pose != "five_pinch":
+                if new_pose != "five_pinch":
                     self._five_grace = 0
                 self._pose_change_has_hand = lms is not None
-                self._on_pose_change(prev, raw_pose, clock)
+                self._on_pose_change(prev, new_pose, clock)
 
         # 手离开画面的宽限超时：超过 TWO_ABSENT_KEEP_S 仍没回到双指状态才真正清空滑动状态
         if (self._two_absent_since is not None
@@ -4222,7 +4253,7 @@ def run(args):
 
             if args.debug_metrics and fresh_info and latest_info and latest_info.get("landmarks"):
                 m = controller.metrics or {}
-                keys = ("r4", "r8", "r12", "r16", "r20", "d48", "sep", "sep_ratio", "ring_ratio")
+                keys = ("r4", "r8", "r12", "r16", "r20", "d48", "d48_iso", "sep", "sep_ratio", "ring_ratio")
                 pos_txt = ""
                 if controller.swipe_pos is not None:
                     pos_txt = (f" pos={controller.swipe_pos[0]:.3f},{controller.swipe_pos[1]:.3f}"

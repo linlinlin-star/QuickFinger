@@ -66,7 +66,7 @@ ITEM_SET = {k for k, _, _ in ITEMS}
 CSV_FIELDS = [
     "kind", "item", "expected", "frame", "t", "hand",
     "builtin", "score", "builtin2", "score2",
-    "r8", "r12", "r16", "r20", "d48", "sep", "sep_ratio",
+    "r8", "r12", "r16", "r20", "d48", "d48_iso", "sep", "sep_ratio",
     "ga_t_spread", "ga_t_rad", "ga_d4max", "ga_reach", "ga_t2m",
     "raw_pose", "stable_pose", "pred", "correct", "latency_ms",
 ]
@@ -158,7 +158,8 @@ def _row_from_info(info, controller, kind, item, expected, frame_idx, t):
         "builtin": builtin if hand else "None", "score": _fmt(score, 4),
         "builtin2": (alt["name"] if alt else ""), "score2": (alt["score"] if alt else ""),
         "r8": _fmt(m.get("r8")), "r12": _fmt(m.get("r12")), "r16": _fmt(m.get("r16")),
-        "r20": _fmt(m.get("r20")), "d48": _fmt(m.get("d48")), "sep": _fmt(m.get("sep")),
+        "r20": _fmt(m.get("r20")), "d48": _fmt(m.get("d48")),
+        "d48_iso": _fmt(m.get("d48_iso")), "sep": _fmt(m.get("sep")),
         "sep_ratio": _fmt(m.get("sep_ratio")),
         "ga_t_spread": _fmt(g.get("t_spread")), "ga_t_rad": _fmt(g.get("t_rad")),
         "ga_d4max": _fmt(g.get("d4max")), "ga_reach": _fmt(g.get("reach")), "ga_t2m": _fmt(g.get("t2m")),

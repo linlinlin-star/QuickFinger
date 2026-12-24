@@ -12,6 +12,7 @@
   - `user_clip/iloveyou_right_click/`：**我爱你手势 ILoveYou = 鼠标右键单击**（`STATIC_CLICK` 加 ILoveYou→right，后端新增 `right_click()`；7 项仿真全过），详见 [user_clip/iloveyou_right_click/README.md](user_clip/iloveyou_right_click/README.md)
   - `user_clip/hold_hotkeys/`：**静态长按默认 3 秒 = 系统快捷键**（Open_Palm 按住 → Win+Tab 展示后台任务；Closed_Fist 按住 → Win+D 显示桌面；两个动作时长可在控制面板分别调整；状态机仿真 + 实机 `keybd_event` 截图验证），详见 [user_clip/hold_hotkeys/README.md](user_clip/hold_hotkeys/README.md)
   - `user_clip/victory_sensitivity/`：**剪刀手（Victory）= 左键单击灵敏度修复（方案 A）**（标签 None + V 几何补位、双指占位豁免 `VICTORY_TRUST_LABEL`、点击待发锁存；13 项仿真全过，44 分钟实机日志回放左键 55→80、Victory 保持段覆盖 45/82→60/82，双指滚动零回归），详见 [user_clip/victory_sensitivity/README.md](user_clip/victory_sensitivity/README.md)
+  - `user_clip/pinch_release/`：**捏合松开后仍判“控制鼠标”修复**（保持期改用各向同性 `d48_iso` + `d48_iso≥0.55` 连续 2 帧二值退出，进入仍用原 `d48`；11 项仿真全过，gesture_media 9 图 + 9 视频 1676 帧逐项 0 回归），详见 [user_clip/pinch_release/README.md](user_clip/pinch_release/README.md)
 
 ## 一、手势与实验映射
 
