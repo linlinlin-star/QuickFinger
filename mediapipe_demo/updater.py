@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""QuickFinger 更新模块：从 GitHub Releases 检查最新版，下载 Windows 发布包并自更新。
+"""QuickFinger 更新模块：从 GitHub / GitCode Releases 检查最新版，下载 Windows 发布包并自更新。
 
 设计要点：
   - 检查/下载都在后台线程执行，不阻塞手势主循环；
   - 打包版（PyInstaller onefile exe）下载完成后可一键替换当前 exe 并重启；
   - 源码运行时不替换源码，只下载更新包并提示手动使用发布版；
-  - 更新源默认是 GitHub Release 最新正式版，可用环境变量
-    QUICKFINGER_UPDATE_API_URL 覆盖（测试/镜像）。
+  - 更新源默认「自动」：优先查 GitCode（国内直连快），只有它没有比当前更新的版本时才查 GitHub，
+    两个来源都可用时取版本号更高的那个；可用环境变量 QUICKFINGER_UPDATE_SOURCE=auto|gitcode|github
+    强制指定，QUICKFINGER_UPDATE_API_URL 仍可覆盖为任意 GitHub 风格 releases/latest 地址（测试/镜像）。
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from urllib.parse import quote
 
 from version import APP_VERSION
 
@@ -35,8 +37,16 @@ GITHUB_API_URL = (
 )
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
 GITHUB_ATOM_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases.atom"
+# GitCode 镜像仓库（OpenAPI v5，Gitee 风格，匿名可读；没有 /releases/latest 之外的 atom 兜底）
+GITCODE_OWNER = "2401_87326531"
+GITCODE_REPO = "QuickFinger"
+GITCODE_API_URL = (
+    f"https://api.gitcode.com/api/v5/repos/{GITCODE_OWNER}/{GITCODE_REPO}/releases?per_page=100"
+)
+GITCODE_RELEASES_URL = f"https://gitcode.com/{GITCODE_OWNER}/{GITCODE_REPO}/releases"
 WINDOWS_ASSET_NAME = "quickefiger-windows.exe"
 UPDATE_API_ENV = "QUICKFINGER_UPDATE_API_URL"
+UPDATE_SOURCE_ENV = "QUICKFINGER_UPDATE_SOURCE"   # auto / gitcode / github
 DOWNLOAD_CHUNK = 64 * 1024
 CHECK_TIMEOUT = 12.0
 DOWNLOAD_TIMEOUT = 60.0
@@ -150,6 +160,21 @@ def select_windows_asset(assets) -> dict | None:
     return candidates[0]
 
 
+def _asset_fields(asset) -> tuple[str | None, str | None, int, str | None]:
+    """从单个 asset 字典提取 (name, browser_download_url, size, digest)；缺失字段取空。"""
+    if not isinstance(asset, dict):
+        return None, None, 0, None
+    asset_name = str(asset.get("name") or "").strip() or None
+    asset_url = str(asset.get("browser_download_url") or "").strip() or None
+    try:
+        asset_size = int(asset.get("size") or 0)
+    except (TypeError, ValueError):
+        asset_size = 0
+    digest = asset.get("digest")
+    asset_digest = digest.strip() if isinstance(digest, str) and digest.strip() else None
+    return asset_name, asset_url, asset_size, asset_digest
+
+
 def parse_release(data) -> ReleaseInfo:
     if not isinstance(data, dict):
         raise UpdateError("GitHub Release 数据格式异常", "parse")
@@ -160,20 +185,7 @@ def parse_release(data) -> ReleaseInfo:
     if not version:
         raise UpdateError(f"无法解析 Release 版本号：{tag}", "parse")
     asset = select_windows_asset(data.get("assets"))
-    asset_name = None
-    asset_url = None
-    asset_size = 0
-    asset_digest = None
-    if asset is not None:
-        asset_name = str(asset.get("name") or "").strip()
-        asset_url = str(asset.get("browser_download_url") or "").strip() or None
-        try:
-            asset_size = int(asset.get("size") or 0)
-        except (TypeError, ValueError):
-            asset_size = 0
-        digest = asset.get("digest")
-        if isinstance(digest, str) and digest.strip():
-            asset_digest = digest.strip()
+    asset_name, asset_url, asset_size, asset_digest = _asset_fields(asset)
     return ReleaseInfo(
         tag=tag,
         version=version,
@@ -181,6 +193,51 @@ def parse_release(data) -> ReleaseInfo:
         notes=str(data.get("body") or ""),
         published_at=str(data.get("published_at") or ""),
         html_url=str(data.get("html_url") or GITHUB_RELEASES_URL),
+        asset_name=asset_name,
+        asset_url=asset_url,
+        asset_size=asset_size,
+        asset_digest=asset_digest,
+    )
+
+
+def parse_gitcode_releases(data) -> ReleaseInfo:
+    """从 GitCode OpenAPI v5 的 releases 列表里挑出版本号最高的正式版。
+
+    GitCode 的 release 对象与 GitHub 形状相近：tag_name / name / body / prerelease / created_at /
+    assets[{name, browser_download_url, type}]，但没有 html_url、published_at、size、digest，
+    所以发布页地址按 releases/tag/<tag> 拼，时间取 created_at；预发布（prerelease 或
+    release_status=="pre"）跳过，版本号按语义元组比较（不是按返回顺序）。
+    """
+    if not isinstance(data, list):
+        raise UpdateError("GitCode Release 数据格式异常", "parse")
+    best = None
+    best_key = None
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("prerelease") is True:
+            continue
+        if str(item.get("release_status") or "").strip().lower() == "pre":
+            continue
+        tag = str(item.get("tag_name") or "").strip()
+        ver = parse_version(tag)
+        if not tag or ver is None:
+            continue
+        key = ver + (0,) * max(0, 16 - len(ver))
+        if best_key is None or key > best_key:
+            best, best_key = item, key
+    if best is None:
+        raise UpdateError("GitCode 上暂无已发布的版本", "no_release")
+    tag = str(best.get("tag_name") or "").strip()
+    asset = select_windows_asset(best.get("assets"))
+    asset_name, asset_url, asset_size, asset_digest = _asset_fields(asset)
+    return ReleaseInfo(
+        tag=tag,
+        version=clean_version(tag),
+        name=str(best.get("name") or tag),
+        notes=str(best.get("body") or ""),
+        published_at=str(best.get("created_at") or ""),
+        html_url=f"{GITCODE_RELEASES_URL}/tag/{quote(tag)}",
         asset_name=asset_name,
         asset_url=asset_url,
         asset_size=asset_size,
@@ -287,9 +344,8 @@ def parse_atom_release(xml_bytes: bytes) -> ReleaseInfo:
     )
 
 
-def fetch_latest_release(api_url: str | None = None, timeout: float = CHECK_TIMEOUT,
-                         opener=None) -> ReleaseInfo:
-    url = api_url or os.environ.get(UPDATE_API_ENV) or GITHUB_API_URL
+def _fetch_github_api(url: str, timeout: float, opener) -> ReleaseInfo:
+    """请求 GitHub 风格的 releases/latest JSON（也是 QUICKFINGER_UPDATE_API_URL 自定义源入口）。"""
     headers = {
         "User-Agent": f"QuickFinger/{get_current_version()}",
         "Accept": "application/vnd.github+json",
@@ -335,6 +391,78 @@ def fetch_latest_release(api_url: str | None = None, timeout: float = CHECK_TIME
     return parse_release(data)
 
 
+def fetch_latest_gitcode_release(timeout: float = CHECK_TIMEOUT, opener=None) -> ReleaseInfo:
+    """从 GitCode OpenAPI v5 拉取 releases 列表并选出版本号最高的正式版（匿名可读）。"""
+    headers = {
+        "User-Agent": f"QuickFinger/{get_current_version()}",
+        "Accept": "application/json",
+    }
+    try:
+        raw = _read_url(GITCODE_API_URL, headers, timeout, opener)
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        if code == 404:
+            raise UpdateError("GitCode 仓库或 Release 不存在（HTTP 404）", "no_release") from exc
+        if code == 429:
+            raise UpdateError("GitCode 请求过于频繁，请稍后重试", "rate_limit") from exc
+        raise UpdateError(f"无法访问 GitCode Releases（HTTP {code}）", "http") from exc
+    except urllib.error.URLError as exc:
+        raise UpdateError("无法连接 GitCode，请检查网络或代理", "network") from exc
+    except (TimeoutError, OSError) as exc:
+        raise UpdateError("检查更新超时，请稍后重试", "network") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise UpdateError("GitCode Release 数据解析失败", "parse") from exc
+    return parse_gitcode_releases(data)
+
+
+def fetch_latest_release(api_url: str | None = None, timeout: float = CHECK_TIMEOUT,
+                         opener=None, source: str | None = None,
+                         current_version: str | None = None) -> ReleaseInfo:
+    """获取最新版本：显式 api_url（参数或环境变量）> source（auto/gitcode/github）。
+
+    auto：先查 GitCode；若它给出了比当前版本更新的正式版就直接采用（不再请求 GitHub）；
+    否则再查 GitHub，两个来源都有结果时取版本号更高的那个；任一来源失败由另一个兜底。
+    """
+    if api_url is None:
+        api_url = os.environ.get(UPDATE_API_ENV)
+    if api_url:
+        return _fetch_github_api(api_url, timeout, opener)
+
+    src = str(source or os.environ.get(UPDATE_SOURCE_ENV) or "auto").strip().lower()
+    if src in ("github", "gh"):
+        return _fetch_github_api(GITHUB_API_URL, timeout, opener)
+    if src in ("gitcode", "atomgit", "gc"):
+        return fetch_latest_gitcode_release(timeout, opener)
+
+    cur = current_version or get_current_version()
+    gc_rel = None
+    gc_err = None
+    try:
+        gc_rel = fetch_latest_gitcode_release(timeout, opener)
+    except UpdateError as exc:
+        gc_err = exc
+    if gc_rel is not None and is_newer_version(gc_rel.version, cur):
+        return gc_rel
+    try:
+        gh_rel = _fetch_github_api(GITHUB_API_URL, timeout, opener)
+    except UpdateError as gh_err:
+        if gc_rel is not None:
+            return gc_rel
+        if gc_err is not None and gc_err.kind == "network" and gh_err.kind == "network":
+            raise UpdateError("无法连接更新源（GitHub / GitCode），请检查网络或代理",
+                              "network") from gh_err
+        if gc_err is not None and gc_err.kind == "no_release" and gh_err.kind == "no_release":
+            raise UpdateError("GitCode 与 GitHub 均暂无已发布的版本", "no_release") from gh_err
+        if gh_err.kind != "no_release":
+            raise gh_err
+        raise gc_err
+    if gc_rel is not None and is_newer_version(gc_rel.version, gh_rel.version):
+        return gc_rel
+    return gh_rel
+
+
 # ---------------------------------------------------------------------------
 # 更新管理器（后台线程 + 状态快照）
 # ---------------------------------------------------------------------------
@@ -346,8 +474,9 @@ class UpdateManager:
                  current_version: str | None = None, frozen: bool | None = None,
                  temp_dir: str | None = None, opener=None, open_url=None,
                  target_exe: str | None = None, target_pid: int | None = None,
-                 restart_args=None):
-        self.api_url = api_url or os.environ.get(UPDATE_API_ENV) or GITHUB_API_URL
+                 restart_args=None, source: str | None = None):
+        self.api_url = api_url or os.environ.get(UPDATE_API_ENV)
+        self.source = str(source or os.environ.get(UPDATE_SOURCE_ENV) or "auto").strip().lower()
         self.timeout = float(timeout)
         self._current_version = (clean_version(current_version)
                                  if current_version else get_current_version())
@@ -495,7 +624,8 @@ class UpdateManager:
     def _run_check_flow(self) -> dict:
         try:
             release = fetch_latest_release(self.api_url, timeout=self.timeout,
-                                           opener=self._opener)
+                                           opener=self._opener, source=self.source,
+                                           current_version=self._current_version)
         except UpdateError as exc:
             with self._lock:
                 self._release = None
@@ -702,7 +832,7 @@ class UpdateManager:
             self._download_failed(f"HTTP {int(getattr(exc, 'code', 0) or 0)}", part_path)
             return
         except urllib.error.URLError:
-            self._download_failed("无法连接 GitHub 下载更新", part_path)
+            self._download_failed("无法连接下载服务器，请检查网络或代理", part_path)
             return
         except UpdateError as exc:
             self._download_failed(str(exc), part_path, retry=(exc.kind != "verify"))

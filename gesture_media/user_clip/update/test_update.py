@@ -44,12 +44,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     latest_status = 200
     download_status = 200
     rate_limited = False
+    gitcode_payload = []
+    gitcode_status = 200
 
     def log_message(self, fmt, *args):
         return
 
     def do_GET(self):
         cls = self.__class__
+        if self.path.startswith("/gitcode/releases"):
+            body = json.dumps(cls.gitcode_payload).encode("utf-8")
+            self.send_response(cls.gitcode_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/releases/latest"):
             body = json.dumps(cls.payload).encode("utf-8")
             self.send_response(cls.latest_status)
@@ -360,7 +370,9 @@ def main():
             up.GITHUB_API_URL = f"{base}/releases/latest"
             up.GITHUB_ATOM_URL = f"{base}/releases.atom"
             _Handler.atom_bytes = atom_xml
-            atom_mgr = up.UpdateManager(api_url=None, timeout=3.0, current_version="0.1.0",
+            old_env_src = os.environ.pop(up.UPDATE_SOURCE_ENV, None)
+            atom_mgr = up.UpdateManager(api_url=None, source="github", timeout=3.0,
+                                        current_version="0.1.0",
                                         frozen=False, temp_dir=os.path.join(tmp, "updates_atom"),
                                         opener=opener, open_url=opened_urls.append)
             snap = atom_mgr.check()
@@ -368,6 +380,8 @@ def main():
             up.GITHUB_API_URL, up.GITHUB_ATOM_URL = old_api, old_atom
             if old_env_api is not None:
                 os.environ[up.UPDATE_API_ENV] = old_env_api
+            if old_env_src is not None:
+                os.environ[up.UPDATE_SOURCE_ENV] = old_env_src
         check("T3j", "GitHub API 限流 -> releases.atom 兜底获取最新版",
               snap["state"] == "available" and snap["latest_version"] == "0.7.0"
               and snap["asset_name"] == "quickefiger-windows.exe"
@@ -468,6 +482,188 @@ def main():
               f"{lab}/{lab2} actions={actions}")
         check("T4i", "主循环已接入更新模块与版本字段",
               hasattr(dmc, "UpdateManager") and hasattr(dmc, "__dict__"))
+
+        print("== T5 GitCode Releases 支持（解析 / 检查 / 下载 / 自动源 / 环境变量）==")
+        old_gh_api, old_gh_atom, old_gc_api = up.GITHUB_API_URL, up.GITHUB_ATOM_URL, up.GITCODE_API_URL
+        old_env_api = os.environ.pop(up.UPDATE_API_ENV, None)
+        old_env_src = os.environ.pop(up.UPDATE_SOURCE_ENV, None)
+        try:
+            def gc_asset(name, path):
+                return {"name": name, "browser_download_url": f"{base}/download/{path}",
+                        "type": "source" if name.endswith(".zip") else "ATTACH_FILE"}
+
+            def gc_release(tag, assets, prerelease=False, status="published", created=None):
+                return {"tag_name": tag, "name": f"QuickFinger {tag}", "body": f"notes {tag}",
+                        "prerelease": prerelease, "release_status": status,
+                        "created_at": created or "2026-12-22T10:00:00+08:00", "assets": assets}
+
+            gc_list = [
+                gc_release("v0.9.0", [gc_asset("v0.9.0.zip", "v0.9.0.zip")],
+                           created="2026-12-01T10:00:00+08:00"),
+                gc_release("v0.10.0", [gc_asset("v0.10.0.zip", "v0.10.0.zip"),
+                                       gc_asset("quickefiger-windows.exe", "quickefiger-windows.exe")]),
+                gc_release("v0.11.0", [gc_asset("v0.11.0.zip", "v0.11.0.zip")], prerelease=True),
+                gc_release("v0.12.0", [gc_asset("v0.12.0.zip", "v0.12.0.zip")], status="pre"),
+            ]
+            # 故意让最高版本排在列表中间/靠前，验证按语义版本挑选而非按返回顺序
+            rel = up.parse_gitcode_releases(gc_list)
+            check("T5a", "解析 GitCode releases：跳过预发布、按版本号取最高正式版、选 exe 附件",
+                  rel.tag == "v0.10.0" and rel.version == "0.10.0" and rel.notes == "notes v0.10.0"
+                  and rel.asset_name == "quickefiger-windows.exe"
+                  and rel.asset_url == f"{base}/download/quickefiger-windows.exe"
+                  and rel.asset_size == 0 and rel.asset_digest is None
+                  and rel.published_at.startswith("2026-12-22")
+                  and rel.html_url == f"{up.GITCODE_RELEASES_URL}/tag/v0.10.0",
+                  f"{rel.version} {rel.asset_name} {rel.html_url}")
+            empty_msg = ""
+            try:
+                up.parse_gitcode_releases([])
+            except up.UpdateError as exc:
+                empty_msg = f"{exc.kind}:{exc}"
+            bad_fmt_ok = False
+            try:
+                up.parse_gitcode_releases({"not": "a list"})
+            except up.UpdateError as exc:
+                bad_fmt_ok = exc.kind == "parse"
+            check("T5b", "空列表 -> no_release；非列表 -> parse 错误",
+                  empty_msg.startswith("no_release") and "GitCode 上暂无已发布的版本" in empty_msg
+                  and bad_fmt_ok, empty_msg)
+
+            up.GITCODE_API_URL = f"{base}/gitcode/releases"
+            up.GITHUB_API_URL = f"{base}/releases/latest"
+            up.GITHUB_ATOM_URL = f"{base}/releases.atom"
+            _Handler.gitcode_payload = gc_list
+            _Handler.gitcode_status = 200
+            _Handler.download_status = 200
+            _Handler.asset_bytes = asset_exe
+            _Handler.rate_limited = False
+            _Handler.latest_status = 200
+
+            gc_opened = []
+            gc_mgr = up.UpdateManager(api_url=None, source="gitcode", timeout=3.0,
+                                      current_version="0.1.0", frozen=False,
+                                      temp_dir=os.path.join(tmp, "updates_gc"),
+                                      opener=opener, open_url=gc_opened.append)
+            snap = gc_mgr.check()
+            check("T5c", "source=gitcode 检查到 v0.10.0，发布页指向 GitCode",
+                  snap["state"] == "available" and snap["latest_version"] == "0.10.0"
+                  and snap["asset_name"] == "quickefiger-windows.exe"
+                  and snap["html_url"] == f"{up.GITCODE_RELEASES_URL}/tag/v0.10.0"
+                  and snap["primary_action"] == "download",
+                  f"{snap['state']} {snap.get('latest_version')} {snap.get('html_url')}")
+            gc_mgr.start_download()
+            snap = gc_mgr.wait(5.0)
+            gc_path = snap.get("asset_path") or ""
+            gc_bytes_ok = bool(gc_path) and os.path.isfile(gc_path) and \
+                open(gc_path, "rb").read() == asset_exe
+            check("T5d", "GitCode 更新包从 attachment 下载并校验通过",
+                  snap["state"] == "ready" and gc_bytes_ok,
+                  f"{snap['state']} {gc_path} {snap.get('message')}")
+
+            def auto_check(current="0.1.0", tag_suffix="a"):
+                m = up.UpdateManager(api_url=None, source="auto", timeout=3.0,
+                                     current_version=current, frozen=False,
+                                     temp_dir=os.path.join(tmp, "updates_auto_" + tag_suffix),
+                                     opener=opener, open_url=[])
+                return m.check()
+
+            # (1) GitCode 有比当前新的正式版 -> 直接采用 GitCode，不再被 GitHub 更高版本覆盖（短路）
+            set_release("v0.20.0", [win_asset(asset_exe)])
+            snap = auto_check("0.1.0", "shortcircuit")
+            check("T5e", "auto：GitCode 有比当前新的版本时优先采用（即使 GitHub 版本号更高）",
+                  snap["state"] == "available" and snap["latest_version"] == "0.10.0"
+                  and snap["html_url"].startswith(up.GITCODE_RELEASES_URL),
+                  f"{snap['state']} {snap.get('latest_version')} {snap.get('html_url')}")
+
+            # (2) GitCode 版本不比当前新 -> 查 GitHub，两边都有结果取更高者
+            _Handler.gitcode_payload = [gc_release("v0.3.0", [gc_asset("quickefiger-windows.exe",
+                                                                     "quickefiger-windows.exe")])]
+            set_release("v0.7.0", [win_asset(asset_exe)])
+            snap = auto_check("0.5.0", "compare")
+            check("T5f", "auto：GitCode 不比当前新时回落 GitHub 并取版本更高者",
+                  snap["state"] == "available" and snap["latest_version"] == "0.7.0"
+                  and snap["html_url"].startswith("https://github.com/"),
+                  f"{snap['state']} {snap.get('latest_version')} {snap.get('html_url')}")
+
+            # (3) GitCode 暂无 Release（空列表）-> 回落 GitHub
+            _Handler.gitcode_payload = []
+            snap = auto_check("0.1.0", "empty")
+            check("T5g", "auto：GitCode 暂无 Release 时回落 GitHub",
+                  snap["state"] == "available" and snap["latest_version"] == "0.7.0",
+                  f"{snap['state']} {snap.get('latest_version')}")
+
+            # (4) GitCode 服务异常（HTTP 500）-> 回落 GitHub
+            _Handler.gitcode_payload = gc_list
+            _Handler.gitcode_status = 500
+            snap = auto_check("0.1.0", "gc500")
+            check("T5h", "auto：GitCode HTTP 异常时回落 GitHub",
+                  snap["state"] == "available" and snap["latest_version"] == "0.7.0",
+                  f"{snap['state']} {snap.get('latest_version')}")
+            _Handler.gitcode_status = 200
+
+            # (5) source=gitcode 时 GitCode 失败不回落，给出明确错误
+            _Handler.gitcode_status = 500
+            gc_bad_mgr = up.UpdateManager(api_url=None, source="gitcode", timeout=3.0,
+                                          current_version="0.1.0", frozen=False,
+                                          temp_dir=os.path.join(tmp, "updates_gc_bad"),
+                                          opener=opener, open_url=[])
+            snap = gc_bad_mgr.check()
+            check("T5i", "source=gitcode 时 HTTP 500 报错且不回落 GitHub",
+                  snap["state"] == "error" and "GitHub" not in (snap.get("message") or "")
+                  and "无法访问 GitCode Releases（HTTP 500）" in (snap.get("message") or ""),
+                  f"{snap['state']} {snap.get('message')}")
+            _Handler.gitcode_status = 200
+
+            # (6) 两个源都连不上 -> 合并提示
+            up.GITHUB_API_URL = "http://127.0.0.1:1/releases/latest"
+            up.GITHUB_ATOM_URL = "http://127.0.0.1:1/releases.atom"
+            up.GITCODE_API_URL = "http://127.0.0.1:1/gitcode/releases"
+            snap = auto_check("0.1.0", "bothdown")
+            check("T5j", "auto：GitHub 与 GitCode 均不可达时提示无法连接更新源",
+                  snap["state"] == "error"
+                  and "无法连接更新源（GitHub / GitCode）" in (snap.get("message") or ""),
+                  f"{snap['state']} {snap.get('message')}")
+            up.GITHUB_API_URL = f"{base}/releases/latest"
+            up.GITHUB_ATOM_URL = f"{base}/releases.atom"
+            up.GITCODE_API_URL = f"{base}/gitcode/releases"
+
+            # (7) 环境变量 QUICKFINGER_UPDATE_SOURCE 可覆盖默认源
+            _Handler.gitcode_payload = gc_list
+            set_release("v0.25.0", [win_asset(asset_exe)])
+            os.environ[up.UPDATE_SOURCE_ENV] = "gitcode"
+            env_gc_mgr = up.UpdateManager(api_url=None, timeout=3.0, current_version="0.1.0",
+                                          frozen=False, temp_dir=os.path.join(tmp, "updates_env_gc"),
+                                          opener=opener, open_url=[])
+            snap_gc = env_gc_mgr.check()
+            os.environ[up.UPDATE_SOURCE_ENV] = "github"
+            env_gh_mgr = up.UpdateManager(api_url=None, timeout=3.0, current_version="0.1.0",
+                                          frozen=False, temp_dir=os.path.join(tmp, "updates_env_gh"),
+                                          opener=opener, open_url=[])
+            snap_gh = env_gh_mgr.check()
+            os.environ.pop(up.UPDATE_SOURCE_ENV, None)
+            check("T5k", "环境变量 QUICKFINGER_UPDATE_SOURCE 可强制指定 gitcode / github",
+                  snap_gc["state"] == "available" and snap_gc["latest_version"] == "0.10.0"
+                  and snap_gh["state"] == "available" and snap_gh["latest_version"] == "0.25.0",
+                  f"{snap_gc.get('latest_version')} / {snap_gh.get('latest_version')}")
+
+            # (8) 新增错误文案的英文翻译
+            import i18n as i18n_mod
+            tr1 = i18n_mod.tr_updater("GitCode 上暂无已发布的版本", "en")
+            tr2 = i18n_mod.tr_updater("无法访问 GitCode Releases（HTTP 500）", "en")
+            tr3 = i18n_mod.tr_updater("无法连接更新源（GitHub / GitCode），请检查网络或代理", "en")
+            tr4 = i18n_mod.tr_updater("无法连接下载服务器，请检查网络或代理", "en")
+            check("T5l", "GitCode/更新源/下载服务器错误文案有英文翻译",
+                  "GitCode" in tr1 and "HTTP 500" in tr2 and "update source" in tr3
+                  and "download server" in tr4,
+                  f"{tr1} | {tr2} | {tr3} | {tr4}")
+        finally:
+            up.GITHUB_API_URL, up.GITHUB_ATOM_URL, up.GITCODE_API_URL = old_gh_api, old_gh_atom, old_gc_api
+            if old_env_api is not None:
+                os.environ[up.UPDATE_API_ENV] = old_env_api
+            if old_env_src is not None:
+                os.environ[up.UPDATE_SOURCE_ENV] = old_env_src
+            else:
+                os.environ.pop(up.UPDATE_SOURCE_ENV, None)
     finally:
         if server is not None:
             server.shutdown()

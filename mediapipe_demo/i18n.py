@@ -209,6 +209,23 @@ _UPDATER_RULES = [
     (re.compile(r"^找不到当前程序所在目录$"), "Cannot locate the app folder"),
     (re.compile(r"^程序目录不可写，无法自动更新，请打开发布页手动下载$"),
      "App folder is not writable · Open the release page to download manually"),
+    (re.compile(r"^GitCode 上暂无已发布的版本$"), "No releases published on GitCode yet"),
+    (re.compile(r"^GitCode 与 GitHub 均暂无已发布的版本$"),
+     "No releases published on GitCode or GitHub yet"),
+    (re.compile(r"^GitCode 仓库或 Release 不存在（HTTP 404）$"),
+     "GitCode repository or release not found (HTTP 404)"),
+    (re.compile(r"^GitCode 请求过于频繁，请稍后重试$"),
+     "GitCode rate limit reached, please try again later"),
+    (re.compile(r"^无法访问 GitCode Releases（HTTP (\d+)）$"),
+     "Cannot access GitCode Releases (HTTP {0})"),
+    (re.compile(r"^无法连接 GitCode，请检查网络或代理$"),
+     "Cannot reach GitCode. Check your network or proxy"),
+    (re.compile(r"^无法连接更新源（GitHub / GitCode），请检查网络或代理$"),
+     "Cannot reach update source (GitHub / GitCode). Check your network or proxy"),
+    (re.compile(r"^GitCode Release 数据解析失败$"), "Failed to parse GitCode release data"),
+    (re.compile(r"^GitCode Release 数据格式异常$"), "Unexpected GitCode release data"),
+    (re.compile(r"^无法连接下载服务器，请检查网络或代理$"),
+     "Cannot reach download server. Check your network or proxy"),
 ]
 
 
