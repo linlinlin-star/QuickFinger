@@ -4,9 +4,10 @@
 界面与控制面板同一套暗色风格，可自由缩放窗口（WINDOW_NORMAL | WINDOW_FREERATIO），支持中英双语：
   - 每行一个动作：左侧是当前绑定的手势图片 + 手势名，右侧「修改 ›」
   - 点击某一行 → 底部候选区列出 4 个手势（每项带图），点击即改；已被占用的手势自动互换
-  - 下方「固定手势（不可修改）」两列对照：其余 10 个手势各带图 + 对应动作，只读展示
+  - 下方「固定手势（不可修改）」两列对照：其余 10 个手势各带图 + 对应动作，只读展示；
+    底部一行说明进入音量 / 亮度 / 缩放模式后怎么调大小（捏合调低 / 缩小，拉开调高 / 放大，松开停止）
   - 底部「恢复默认」；修改立即写回 settings 的 mapping 字段并同步到 controller.STATIC_CLICK
-逻辑画布 540×715；窗口大小变化时等比缩放并居中显示。
+逻辑画布 540×740；窗口大小变化时等比缩放并居中显示。
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from gesture_mapping import (
     action_label,
     assign_gesture,
     ensure_circle_alpha,
+    fixed_gesture_hint,
     fixed_gesture_items,
     gesture_for_action,
     gesture_label,
@@ -38,7 +40,7 @@ from i18n import normalize_lang, tr
 # HighGUI 在部分 Windows 机器上显示非 ASCII 窗口标题会乱码，标题保持 ASCII。
 MAPPING_TITLE = "QuickFinger Mapping"
 MAP_W = 540
-MAP_H = 715
+MAP_H = 740
 
 PAD = 24
 RIGHT = MAP_W - PAD
@@ -60,7 +62,7 @@ PICKER_ICON_X = 6
 PICKER_TEXT_GAP = 5
 PICKER_TEXT_PAD_R = 6
 
-# 固定手势（不可修改）对照区：分隔线 → 标题 → 2 列 × 5 行
+# 固定手势（不可修改）对照区：分隔线 → 标题 → 2 列 × 5 行 → 模式调节说明
 FIXED_LINE_Y = 468
 FIXED_TITLE_Y = 477
 FIXED_GRID_TOP = 498
@@ -68,10 +70,11 @@ FIXED_COL_GAP = 12
 FIXED_ROW_H = 31
 FIXED_ICON = 22
 FIXED_TEXT_GAP = 10
+FIXED_HINT_Y = 657
 
-RESET_RECT = (RIGHT - 132, 671, RIGHT, 703)
+RESET_RECT = (RIGHT - 132, 692, RIGHT, 724)
 DEFAULT_LINE_Y = 366
-BOTTOM_LINE_Y = 663
+BOTTOM_LINE_Y = 684
 
 
 class MappingPanel:
@@ -416,6 +419,13 @@ class MappingPanel:
             d.text((tx, cy - (nb[3] - nb[1]) / 2 - nb[1]), name_s, font=fname_font, fill=TEXT)
             d.text((x0 + cell_w - act_w - ab[0], cy - (ab[3] - ab[1]) / 2 - ab[1]),
                    act_s, font=fact_font, fill=TEXT_DIM)
+
+        # 模式调节说明（音量 / 亮度 / 缩放进入后怎么调大小），只读提示
+        hint = fixed_gesture_hint(lang)
+        if hint:
+            hint_font = self._font(12)
+            hint = self._fit_text(d, hint, hint_font, RIGHT - PAD)
+            d.text((PAD, FIXED_HINT_Y), hint, font=hint_font, fill=TEXT_DIM)
 
         # ---- 底栏：默认状态 + 恢复默认 ----
         d.line([(PAD, BOTTOM_LINE_Y), (RIGHT, BOTTOM_LINE_Y)], fill=LINE, width=1)

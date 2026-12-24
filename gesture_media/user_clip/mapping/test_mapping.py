@@ -9,7 +9,7 @@ M5 状态机：点赞 / 摇滚改绑后仍按手势就绪（几何保持时间�
 M6 悬浮胶囊 / 预览 HUD / 手势说明跟随当前映射
 M7 托盘菜单「修改映射…」与新增双语文案
 M8 固定手势对照区（不可修改）：10 项数据、中英文案、长按秒数跟随设置、布局不重叠、
-   只读不可点、文字不溢出单元格
+   只读不可点、文字不溢出单元格、底部模式调节说明（音量/亮度/缩放进入后捏合/拉开怎么调）
 M9 手势图标圆形透明：rock.png 圆形透明底、方形图标兜底裁圆、映射窗口与悬浮胶囊不再溢出
 
 全部使用临时设置文件与 DryRunBackend，不改动真实 outputs，也不注入真实鼠标事件。
@@ -498,6 +498,31 @@ def main():
         check("M8j", "固定手势区英文渲染正常且与中文不同",
               img_fix_en.shape == (mp.MAP_H, mp.MAP_W, 3)
               and not np.array_equal(img_fix_en, mp2.render(force=True)))
+
+        zh_hint = gm.fixed_gesture_hint("zh")
+        en_hint = gm.fixed_gesture_hint("en")
+        check("M8k", "固定手势区模式调节说明：说明音量/亮度/缩放模式内捏合调低(缩小)、拉开调高(放大)、松开停止",
+              all(k in zh_hint for k in ("音量", "亮度", "缩放", "捏合", "调低", "缩小", "拉开", "调高", "放大", "松开", "停止"))
+              and all(k in en_hint for k in ("lower", "zoom out", "raise", "zoom in", "release"))
+              and not has_cjk(en_hint)
+              and "（" not in en_hint)
+        hint_font = mp2._font(12)
+        hint_max_w = mp.RIGHT - mp.PAD
+        zh_hint_w = _cell_text_w(zh_hint, hint_font)
+        en_hint_w = _cell_text_w(en_hint, hint_font)
+        check("M8l", "模式调节说明中英文都能单行放下（不出现省略号）且位于固定手势网格与底栏之间",
+              zh_hint_w <= hint_max_w and en_hint_w <= hint_max_w
+              and mp.FIXED_GRID_TOP + 5 * mp.FIXED_ROW_H <= mp.FIXED_HINT_Y
+              and mp.FIXED_HINT_Y + 18 <= mp.BOTTOM_LINE_Y
+              and mp.BOTTOM_LINE_Y <= mp.RESET_RECT[1],
+              f"zh={zh_hint_w}px en={en_hint_w}px max={hint_max_w}px")
+        band_zh = mp2.render(force=True)
+        band_en = img_fix_en
+        y0h, y1h = mp.FIXED_HINT_Y - 1, min(mp.FIXED_HINT_Y + 17, mp.MAP_H)
+        zh_px = int((band_zh[y0h:y1h, mp.PAD:mp.RIGHT, :3].max(axis=2) > 90).sum())
+        en_px = int((band_en[y0h:y1h, mp.PAD:mp.RIGHT, :3].max(axis=2) > 90).sum())
+        check("M8m", "模式调节说明已实际绘制在固定手势区底部（中英文均有文字像素）",
+              zh_px > 150 and en_px > 150, f"zh_px={zh_px} en_px={en_px}")
 
         print("== M9 手势图标圆形透明（摇滚图标不溢出） ==")
         rock_im = Image.open(os.path.join(ICON_DIR, "rock.png"))

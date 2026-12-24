@@ -14,20 +14,6 @@ QuickFinger 是一个基于 MediaPipe Gesture Recognizer 与手部 21 关键点�
 
 个人设置与校准数据保存在 `%AppData%\QuickFinger`。内置更新功能会从 GitCode Releases 或 GitHub Releases 获取最新版（默认自动：并发实测两边的 Releases 接口，优先向响应更快且可达的一方取更新，首选源没有比当前更新的版本或失败时自动回落另一方；也可用环境变量 `QUICKFINGER_UPDATE_SOURCE=gitcode` 或 `github` 强制指定更新源），并替换安装目录里的 `QuickFinger.exe`，因此使用默认的用户目录（或其他可写目录）可自动更新；如果自定义到 `Program Files` 等受保护目录，更新时会提示手动下载安装包。卸载程序不会删除个人设置。
 
-## 构建与打包
-
-```powershell
-cd mediapipe_demo
-
-# 1. 生成单文件程序 mediapipe_demo\dist\quickefiger.exe
-.\.venv\Scripts\python.exe build_release.py
-
-# 2. 用 Inno Setup 编译安装向导（ISCC 需已安装，输出到 release\）
-ISCC.exe /DAppVersion=0.0.3 ..\installer\QuickFinger.iss
-```
-
-推送 `v*` 标签时，GitHub Actions 会自动构建并同时发布 `quickefiger-windows.exe` 与 `QuickFinger-Setup-v<版本>.exe`。
-
 ## 手势映射
 
 | 手势图 | 手势 | 动作 |

@@ -62,6 +62,18 @@ FIXED_GESTURE_ROWS = (
 )
 
 
+# 固定手势区底部的一行模式调节说明：进入音量 / 亮度 / 缩放模式后怎么调大小。
+FIXED_GESTURE_HINTS = {
+    "zh": "进入音量/亮度/缩放模式后：拇指+食指捏合调低（缩小），拉开调高（放大），松开停止",
+    "en": "In mode: pinch = lower / zoom out, spread = raise / zoom in, release = stop",
+}
+
+
+def fixed_gesture_hint(lang: str = "zh") -> str:
+    """固定手势对照区底部说明：音量 / 亮度 / 缩放模式内捏合与拉开的调节方式。"""
+    return FIXED_GESTURE_HINTS[normalize_lang(lang)]
+
+
 def fixed_gesture_items(lang: str = "zh", hold_seconds=None):
     """固定手势对照表：返回 [(图标文件名, 手势名, 动作文案)]（按当前语言）。
 
