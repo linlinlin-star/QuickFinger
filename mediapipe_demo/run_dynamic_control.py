@@ -976,6 +976,78 @@ def _dist2(a, b) -> float:
     return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
 
 
+def _euro_alpha(cutoff: float, dt: float) -> float:
+    """一阶低通在截止频率 cutoff(Hz)、帧间隔 dt(s) 下的平滑系数（EMA 的 α）。"""
+    tau = 1.0 / (2.0 * math.pi * max(cutoff, 1e-3))
+    return 1.0 / (1.0 + tau / dt)
+
+
+class PointerDenoiser:
+    """手抖抑制：3 点中值去尖刺 + One Euro 自适应低通。
+
+    - 去尖刺：只有当前点偏离 3 点中值超过阈值（MediaPipe 单帧跳点）才用中值替换，
+      正常轨迹原样通过，不引入固定 1 帧滞后；阈值取 max(spike, 1.6×近期单帧步长中位数)，
+      快速移动时阈值随步长抬高，不会把正常快移误当成跳点；
+    - One Euro（Casiez 2012）：手停/慢动时用低截止频率 min_cutoff 压掉关键点抖动，
+      手快速移动时截止频率随速度抬高 cutoff = min_cutoff + beta*|v|，自动放开保持跟手。
+    坐标用归一化画面坐标（0~1），速度单位 1/s；只有 jitter>0 时才接入（0=关闭，与旧行为一致）。
+    """
+
+    def __init__(self, d_cutoff: float = 1.0):
+        self.d_cutoff = float(d_cutoff)
+        self._hist = []
+        self._last_raw = None
+        self._steps = []
+        self._out = None
+        self._vel = None
+        self._t = None
+
+    def reset(self):
+        self._hist = []
+        self._last_raw = None
+        self._steps = []
+        self._out = None
+        self._vel = None
+        self._t = None
+
+    def update(self, fx: float, fy: float, now: float, min_cutoff: float, beta: float,
+               spike: float = 0.005):
+        if self._last_raw is not None:
+            self._steps.append(max(abs(fx - self._last_raw[0]), abs(fy - self._last_raw[1])))
+            if len(self._steps) > 5:
+                self._steps.pop(0)
+        self._last_raw = (fx, fy)
+        self._hist.append((fx, fy))
+        if len(self._hist) > 3:
+            self._hist.pop(0)
+        if len(self._hist) == 3:
+            mx = sorted(p[0] for p in self._hist)[1]
+            my = sorted(p[1] for p in self._hist)[1]
+            ref = sorted(self._steps)[len(self._steps) // 2] if self._steps else 0.0
+            thr = max(spike, 1.6 * ref)
+            if abs(fx - mx) > thr or abs(fy - my) > thr:
+                fx, fy = mx, my
+        if self._out is None:
+            self._out = [fx, fy]
+            self._vel = [0.0, 0.0]
+            self._t = now
+            return fx, fy
+        dt = now - self._t
+        if dt <= 1e-4:
+            dt = 1.0 / 30.0
+        dt = min(dt, 0.2)   # 掉帧/切后台后不放大速度
+        self._t = now
+        a_d = _euro_alpha(self.d_cutoff, dt)
+        raw = (fx, fy)
+        for i in range(2):
+            dx = (raw[i] - self._out[i]) / dt
+            self._vel[i] = a_d * dx + (1.0 - a_d) * self._vel[i]
+            cutoff = min_cutoff + beta * abs(self._vel[i])
+            a = _euro_alpha(cutoff, dt)
+            self._out[i] = a * raw[i] + (1.0 - a) * self._out[i]
+        return self._out[0], self._out[1]
+
+
 class DynamicMouseController:
     # ---- 捏合判定（比值基于掌长 dist(wrist, middle_mcp)） ----
     # 素材标定（gesture_media）：pinch 素材 d48 最高 0.42、r8 最低 1.49；
@@ -1255,7 +1327,7 @@ class DynamicMouseController:
     def __init__(self, backend, screen_w: int, screen_h: int,
                  gain: float = 1.25, deadzone: float = 0.0003, smooth: float = 0.55,
                  swipe_min_dist: float = SWIPE_MIN_DIST, swipe_steps: int = 3,
-                 swipe_repeat_s: float = SWIPE_REPEAT_S):
+                 swipe_repeat_s: float = SWIPE_REPEAT_S, jitter: float = 0.0):
         self.backend = backend
         self.takeover_enabled = True
         self.screen_w, self.screen_h = int(screen_w), int(screen_h)
@@ -1263,6 +1335,10 @@ class DynamicMouseController:
         self.gain = float(gain)
         self.deadzone = float(deadzone)
         self.smooth = float(smooth)
+        # 手抖抑制强度 0~1（控制面板「手抖抑制」）：0=关闭（旧行为），越大静止滤波越强；
+        # 见 _jitter_params() 与 PointerDenoiser（3 点中值 + One Euro 自适应低通）
+        self.jitter = max(0.0, min(1.0, float(jitter)))
+        self._jitter_filters = {"_pinch": None, "_drag": None}
         self.swipe_min_dist = float(swipe_min_dist)
         self.swipe_min_dist_h = max(self.SWIPE_MIN_DIST_H, self.swipe_min_dist * 1.6)
         self.swipe_steps = max(1, int(swipe_steps))
@@ -1891,17 +1967,45 @@ class DynamicMouseController:
         self.pinch_anchor = (fx, fy)
         self._follow_pointer(fx, fy, "_pinch")
 
+    # ---- 手抖抑制参数映射（控制面板「手抖抑制」0~1）----
+    # 阻尼只作用在“手停/慢动”时的抖动上：静止截止频率随强度下降（1.0 时 1.2Hz，几乎不动），
+    # 手一动速度项 beta*|v| 立刻把截止频率抬上去（0.05 归一化/帧·30fps≈1.5/s → +60Hz），不拖影。
+    JITTER_MIN_CUTOFF_LOW = 1.2    # 强度 1.0 时的静止截止频率(Hz)
+    JITTER_MIN_CUTOFF_HIGH = 5.0   # 强度 →0+ 时的静止截止频率(Hz)
+    JITTER_BETA = 40.0             # 速度自适应系数（归一化坐标 1/s）
+    JITTER_SPIKE = 0.005           # 中值去尖刺阈值（归一化坐标，≈画面宽度 0.5%，约 6px@1280）
+
+    def _jitter_params(self, j: float):
+        j = max(0.0, min(1.0, float(j)))
+        min_cutoff = self.JITTER_MIN_CUTOFF_HIGH * (
+            (self.JITTER_MIN_CUTOFF_LOW / self.JITTER_MIN_CUTOFF_HIGH) ** j)
+        return min_cutoff, self.JITTER_BETA
+
     def _follow_pointer(self, fx, fy, prefix: str):
         """指针跟随 (fx, fy)（归一化画面坐标）：相对位移 * 增益，带平滑与死区。
 
         捏合移动（prefix="_pinch"）与五指捏合拖动（prefix="_drag"）共用同一套手感参数。
         首次调用只建立锚点不移动，避免进入/切换手势时指针跳一下。
+        「手抖抑制」>0 时，原始指尖坐标先过中值去尖刺 + One Euro 自适应低通（PointerDenoiser）再进平滑链；
+        =0 时完全绕过（与旧行为逐位一致）。滤镜状态挂在各 prefix 上，平滑锚点被清空时一并重置。
         """
         smooth = getattr(self, prefix + "_smooth")
         if smooth is None:
             setattr(self, prefix + "_smooth", (fx, fy))
             setattr(self, prefix + "_applied", (fx, fy))
+            self._jitter_filters[prefix] = None
             return
+        jit = float(getattr(self, "jitter", 0.0))
+        if jit > 1e-6:
+            denoiser = self._jitter_filters.get(prefix)
+            if denoiser is None:
+                denoiser = PointerDenoiser()
+                self._jitter_filters[prefix] = denoiser
+            mc, beta = self._jitter_params(jit)
+            fx, fy = denoiser.update(fx, fy, float(getattr(self, "clock", 0.0)), mc, beta,
+                                     spike=self.JITTER_SPIKE)
+        else:
+            self._jitter_filters[prefix] = None
         px, py = smooth
         a = self.smooth
         sx = px + a * (fx - px)
@@ -3816,6 +3920,7 @@ def run(args):
     eff_gain = _eff(getattr(args, "gain", None), "gain")
     eff_deadzone = _eff(getattr(args, "deadzone", None), "deadzone")
     eff_smooth = _eff(getattr(args, "smooth", None), "smooth")
+    eff_jitter = _eff(getattr(args, "jitter", None), "jitter")
     eff_swipe_min = _eff(getattr(args, "swipe_min", None), "swipe_min_dist")
     eff_swipe_steps = _eff(getattr(args, "swipe_steps", None), "swipe_steps")
     eff_swipe_repeat = _eff(getattr(args, "swipe_repeat", None), "swipe_repeat_s")
@@ -3831,7 +3936,7 @@ def run(args):
 
     controller = DynamicMouseController(
         backend, backend.screen_w, backend.screen_h,
-        gain=eff_gain, deadzone=eff_deadzone, smooth=eff_smooth,
+        gain=eff_gain, deadzone=eff_deadzone, smooth=eff_smooth, jitter=eff_jitter,
         swipe_min_dist=eff_swipe_min, swipe_steps=eff_swipe_steps,
         swipe_repeat_s=eff_swipe_repeat,
     )
@@ -4487,6 +4592,7 @@ def build_arg_parser():
     p.add_argument("--gain", type=float, default=None, help="捏合移动鼠标的相对增益（默认读取设置文件，初始 1.25）")
     p.add_argument("--deadzone", type=float, default=None, help="捏合移动防抖死区（默认读取设置文件，初始 0.0003）")
     p.add_argument("--smooth", type=float, default=None, help="捏合移动平滑系数（0~1，默认读取设置文件，初始 0.55）")
+    p.add_argument("--jitter", type=float, default=None, help="手抖抑制强度（0~1，0=关闭；默认读取设置文件，初始 0.5）")
     p.add_argument("--swipe-min", type=float, default=None, help="滑动识别最小位移（单位画面高度，默认读取设置文件，初始 0.10）")
     p.add_argument("--swipe-steps", type=int, default=None, help="每次触发滚动的滚轮格数（默认读取设置文件，初始 3）")
     p.add_argument("--swipe-repeat", type=float, default=None,

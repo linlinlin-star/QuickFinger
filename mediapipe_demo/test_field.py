@@ -1330,6 +1330,7 @@ def run(args):
     backend = FieldBackend(state)
     ctrl = TestFieldController(
         backend, state, gain=args.gain, deadzone=args.deadzone, smooth=args.smooth,
+        jitter=args.jitter,
         swipe_min_dist=args.swipe_min, swipe_steps=args.swipe_steps,
         swipe_repeat_s=args.swipe_repeat,
     )
@@ -1552,6 +1553,7 @@ def main():
     p.add_argument("--gain", type=float, default=1.25, help="捏合移动指针的相对增益（默认 1.25）")
     p.add_argument("--deadzone", type=float, default=0.0003, help="捏合移动防抖死区（默认 0.0003）")
     p.add_argument("--smooth", type=float, default=0.55, help="捏合移动平滑系数（0~1，默认 0.55）")
+    p.add_argument("--jitter", type=float, default=0.0, help="手抖抑制强度（0~1，0=关闭，默认 0 便于对照）")
     p.add_argument("--swipe-min", type=float, default=0.10, help="滑动识别最小位移（默认 0.10）")
     p.add_argument("--swipe-steps", type=int, default=3, help="每次触发滚动的格数（默认 3）")
     p.add_argument("--swipe-repeat", type=float, default=0.18, help="保持方向时连续滚动的间隔秒数（默认 0.18）")
