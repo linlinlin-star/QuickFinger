@@ -1,0 +1,39 @@
+name: QuickFinger CI
+
+# GitCode / AtomGit 代码化流水线：跨平台测试门禁。
+# 说明：GitCode 托管 Runner 只有 Linux，跑不了依赖 Windows API 的手势/托盘测试与 Inno Setup 打包，
+# 这里只做跨平台检查（语法编译、ruff 致命错误、纯标准库的 GitCode 发布脚本自测）；
+# 完整的 Windows 测试套件与安装包构建由 GitHub Actions（windows-latest）执行。
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - debug
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: 跨平台测试门禁
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: checkout
+
+      - name: Show Python version
+        run: python3 --version
+
+      - name: Syntax check (compileall)
+        run: python3 -m compileall -q mediapipe_demo gesture_media
+
+      - name: Ruff critical checks
+        run: |
+          python3 -m ruff --version >/dev/null 2>&1 || python3 -m pip install --quiet --user --break-system-packages ruff || python3 -m pip install --quiet --user ruff
+          python3 -m ruff check --select E9,F63,F7,F82 --exclude .venv .
+
+      - name: GitCode release publisher self-test
+        run: python3 gesture_media/user_clip/gitcode_release/test_gitcode_release.py

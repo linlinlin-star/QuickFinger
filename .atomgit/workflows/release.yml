@@ -1,0 +1,50 @@
+name: QuickFinger Release Check
+
+# GitCode / AtomGit 代码化流水线：发布校验（标签推送触发）。
+# Windows 安装包不能在本平台构建（托管 Runner 只有 Linux，无 Inno Setup / Windows API），
+# 实际构建与发布由 GitHub Actions 的 Release 工作流完成：windows-latest 构建安装包 →
+# 发 GitHub Release → 通过 publish_gitcode_release.py 同步到 GitCode Releases。
+# 本流水线在标签推送后等待并匿名校验：GitCode Releases 上该 tag 的正式版 Release 已存在，
+# 且 quickefiger-windows.exe 能被客户端更新器直接匿名下载（不需要任何令牌）。
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  verify-release:
+    name: 校验 GitCode Release 可更新
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: checkout
+
+      - name: Syntax check (compileall)
+        run: python3 -m compileall -q mediapipe_demo gesture_media
+
+      - name: Wait for GitCode Release and verify assets
+        run: |
+          REF="${ATOMGIT_REF:-}"
+          case "$REF" in
+            refs/tags/*) TAG="${REF#refs/tags/}" ;;
+            *) TAG="${REF##*/}" ;;
+          esac
+          if [ -z "$TAG" ]; then
+            echo "无法解析触发标签（ATOMGIT_REF 为空），请在推送 v* 标签时触发本流水线"
+            exit 1
+          fi
+          echo "校验标签：$TAG"
+          # GitHub Actions 在 windows-latest 上构建并同步到 GitCode Releases 需要几分钟，最多等约 30 分钟
+          for i in $(seq 1 90); do
+            if python3 mediapipe_demo/publish_gitcode_release.py --verify-only --tag "$TAG"; then
+              echo "GitCode Release $TAG 已就绪：quickefiger-windows.exe 可匿名下载，客户端可从 GitCode 获取更新。"
+              exit 0
+            fi
+            echo "第 $i 次校验未通过，20 秒后重试…"
+            sleep 20
+          done
+          echo "等待超时：GitCode Release $TAG 未就绪。请确认 GitHub Actions 的 Release 工作流成功，且 GitHub 仓库已配置 GITCODE_TOKEN Secret。"
+          exit 1

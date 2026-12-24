@@ -40,6 +40,7 @@ jobs:
             "gesture_media/user_clip/i18n/test_i18n.py",
             "gesture_media/user_clip/mapping/test_mapping.py",
             "gesture_media/user_clip/settings_code/test_settings_code.py",
+            "gesture_media/user_clip/gitcode_release/test_gitcode_release.py",
             "gesture_media/user_clip/release/test_release_packaging.py"
           )
           $failed = @()
