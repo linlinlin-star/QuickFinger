@@ -5,9 +5,11 @@
   - 检查/下载都在后台线程执行，不阻塞手势主循环；
   - 打包版（PyInstaller onefile exe）下载完成后可一键替换当前 exe 并重启；
   - 源码运行时不替换源码，只下载更新包并提示手动使用发布版；
-  - 更新源默认「自动」：优先查 GitCode（国内直连快），只有它没有比当前更新的版本时才查 GitHub，
-    两个来源都可用时取版本号更高的那个；可用环境变量 QUICKFINGER_UPDATE_SOURCE=auto|gitcode|github
-    强制指定，QUICKFINGER_UPDATE_API_URL 仍可覆盖为任意 GitHub 风格 releases/latest 地址（测试/镜像）。
+  - 更新源支持 auto / gitcode / github：auto 会并发实测 GitCode 与 GitHub 的 Releases 接口，
+    优先向响应更快且可达的一方取更新（结果缓存 PROBE_CACHE_TTL 秒），首选源没有比当前更新的
+    版本或请求失败时自动回落另一方并比较版本号取更高者；gitcode / github 则固定单源；
+  - 可用环境变量 QUICKFINGER_UPDATE_SOURCE=auto|gitcode|github 覆盖（优先级高于设置项），
+    QUICKFINGER_UPDATE_API_URL 仍可覆盖为任意 GitHub 风格 releases/latest 地址（测试/镜像）。
 """
 
 from __future__ import annotations
@@ -50,6 +52,9 @@ UPDATE_SOURCE_ENV = "QUICKFINGER_UPDATE_SOURCE"   # auto / gitcode / github
 DOWNLOAD_CHUNK = 64 * 1024
 CHECK_TIMEOUT = 12.0
 DOWNLOAD_TIMEOUT = 60.0
+PROBE_TIMEOUT = 2.5          # auto 选源时并发探测单个更新源（GitCode / GitHub）的超时（秒）
+PROBE_CACHE_TTL = 1800.0     # 实测选源结果的缓存时长（秒，30 分钟）
+PROBE_TIE_MARGIN = 0.05      # GitHub 需领先 GitCode 超过该秒数才算更快（差距在噪声内优先 GitCode）
 
 
 class UpdateError(Exception):
@@ -133,6 +138,16 @@ def get_current_version() -> str:
         except Exception:
             pass
     return clean_version(APP_VERSION) or str(APP_VERSION)
+
+
+def normalize_update_source(value) -> str:
+    """把更新源设置归一成 auto / gitcode / github（无法识别时回退 auto）。"""
+    v = str(value or "").strip().lower()
+    if v in ("gitcode", "atomgit", "gc", "cn", "china", "domestic", "国内"):
+        return "gitcode"
+    if v in ("github", "gh", "global", "intl", "international", "foreign", "国外"):
+        return "github"
+    return "auto"
 
 
 def select_windows_asset(assets) -> dict | None:
@@ -302,6 +317,95 @@ def _read_url(url: str, headers: dict, timeout: float, opener) -> bytes:
             pass
 
 
+# ---------------------------------------------------------------------------
+# 自动选源：并发实测 GitCode / GitHub Releases 接口的响应耗时
+# ---------------------------------------------------------------------------
+
+_PROBE_CACHE: dict = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+
+
+def reset_source_probe_cache():
+    """清空自动选源的探测缓存（切换设置 / 测试用）。"""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _probe_source_latency(url: str, timeout: float, opener) -> float | None:
+    """请求一次接口并只等响应头到达，返回耗时（秒）；不可达返回 None。
+
+    任何 HTTP 响应（含 4xx/5xx）都说明网络可达，按耗时参与比较。
+    """
+    headers = {
+        "User-Agent": f"QuickFinger/{get_current_version()}",
+        "Accept": "application/json",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    t0 = time.monotonic()
+    try:
+        resp = _open_request(req, opener, timeout)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return time.monotonic() - t0
+    except Exception:
+        return None
+    try:
+        resp.close()
+    except Exception:
+        pass
+    return time.monotonic() - t0
+
+
+def probe_preferred_source(timeout: float | None = None, opener=None,
+                           use_cache: bool = True) -> str | None:
+    """并发探测 GitCode 与 GitHub 的 Releases 接口，返回更快可达的来源。
+
+    返回 "gitcode" / "github"；两边都不可达返回 None。
+    结果按当前 (GITCODE_API_URL, GITHUB_API_URL) 缓存 PROBE_CACHE_TTL 秒，避免每次检查都重复测速。
+    两边都可达时，只有 GitHub 领先超过 PROBE_TIE_MARGIN 秒才优先 GitHub，否则优先 GitCode。
+    """
+    if timeout is None:
+        timeout = PROBE_TIMEOUT
+    key = (GITCODE_API_URL, GITHUB_API_URL)
+    if use_cache:
+        with _PROBE_CACHE_LOCK:
+            hit = _PROBE_CACHE.get(key)
+            if hit is not None and hit[1] > time.monotonic():
+                return hit[0]
+
+    latencies: dict[str, float | None] = {}
+
+    def worker(name: str, url: str):
+        latencies[name] = _probe_source_latency(url, timeout, opener)
+
+    threads = [
+        threading.Thread(target=worker, args=("gitcode", GITCODE_API_URL), daemon=True),
+        threading.Thread(target=worker, args=("github", GITHUB_API_URL), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout + 1.0)
+    gc = latencies.get("gitcode")
+    gh = latencies.get("github")
+    if gc is None and gh is None:
+        chosen = None
+    elif gh is None:
+        chosen = "gitcode"
+    elif gc is None:
+        chosen = "github"
+    else:
+        # GitHub 必须明显更快（超过 PROBE_TIE_MARGIN）才选它；差距在噪声内时优先 GitCode
+        chosen = "github" if gh + PROBE_TIE_MARGIN < gc else "gitcode"
+    if chosen is not None:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[key] = (chosen, time.monotonic() + PROBE_CACHE_TTL)
+    return chosen
+
+
 def parse_atom_release(xml_bytes: bytes) -> ReleaseInfo:
     """GitHub API 限流时的兜底：解析 releases.atom 的最新条目，构造发布 exe 地址。"""
     ns = "{http://www.w3.org/2005/Atom}"
@@ -417,50 +521,73 @@ def fetch_latest_gitcode_release(timeout: float = CHECK_TIMEOUT, opener=None) ->
     return parse_gitcode_releases(data)
 
 
+def _fetch_from_source(name: str, timeout: float, opener) -> ReleaseInfo:
+    if name == "gitcode":
+        return fetch_latest_gitcode_release(timeout, opener)
+    return _fetch_github_api(GITHUB_API_URL, timeout, opener)
+
+
+def _merge_source_errors(first_err: UpdateError | None, second_err: UpdateError) -> UpdateError:
+    """两个来源都失败时的合并错误：网络都不通 / 都没有 Release 给出合并提示，否则优先报具体错误。"""
+    if first_err is None:
+        return second_err
+    if first_err.kind == "network" and second_err.kind == "network":
+        return UpdateError("无法连接更新源（GitHub / GitCode），请检查网络或代理", "network")
+    if first_err.kind == "no_release" and second_err.kind == "no_release":
+        return UpdateError("GitCode 与 GitHub 均暂无已发布的版本", "no_release")
+    if second_err.kind == "no_release":
+        return first_err
+    return second_err
+
+
+def _fetch_auto(cur: str, timeout: float, opener) -> ReleaseInfo:
+    """auto：按实测延迟选首选源；首选源有更新直接返回，否则回落另一源并比较版本号取更高者。"""
+    pref = probe_preferred_source(timeout=min(PROBE_TIMEOUT, timeout), opener=opener)
+    if pref == "github":
+        first, second = "github", "gitcode"
+    else:
+        first, second = "gitcode", "github"
+
+    first_rel = None
+    first_err = None
+    try:
+        first_rel = _fetch_from_source(first, timeout, opener)
+    except UpdateError as exc:
+        first_err = exc
+    if first_rel is not None and is_newer_version(first_rel.version, cur):
+        return first_rel
+
+    try:
+        second_rel = _fetch_from_source(second, timeout, opener)
+    except UpdateError as second_err:
+        if first_rel is not None:
+            return first_rel
+        raise _merge_source_errors(first_err, second_err) from second_err
+    if first_rel is not None and is_newer_version(first_rel.version, second_rel.version):
+        return first_rel
+    return second_rel
+
+
 def fetch_latest_release(api_url: str | None = None, timeout: float = CHECK_TIMEOUT,
                          opener=None, source: str | None = None,
                          current_version: str | None = None) -> ReleaseInfo:
     """获取最新版本：显式 api_url（参数或环境变量）> source（auto/gitcode/github）。
 
-    auto：先查 GitCode；若它给出了比当前版本更新的正式版就直接采用（不再请求 GitHub）；
-    否则再查 GitHub，两个来源都有结果时取版本号更高的那个；任一来源失败由另一个兜底。
+    auto：并发实测 GitCode 与 GitHub 的响应耗时（缓存 PROBE_CACHE_TTL 秒），先查更快可达的一方；
+    它给出了比当前版本更新的正式版就直接采用，否则回落另一方（单选源时不回落），
+    两个来源都有结果时取版本号更高的那个；任一来源失败由另一个兜底。
     """
     if api_url is None:
         api_url = os.environ.get(UPDATE_API_ENV)
     if api_url:
         return _fetch_github_api(api_url, timeout, opener)
 
-    src = str(source or os.environ.get(UPDATE_SOURCE_ENV) or "auto").strip().lower()
-    if src in ("github", "gh"):
+    src = normalize_update_source(source or os.environ.get(UPDATE_SOURCE_ENV) or "auto")
+    if src == "github":
         return _fetch_github_api(GITHUB_API_URL, timeout, opener)
-    if src in ("gitcode", "atomgit", "gc"):
+    if src == "gitcode":
         return fetch_latest_gitcode_release(timeout, opener)
-
-    cur = current_version or get_current_version()
-    gc_rel = None
-    gc_err = None
-    try:
-        gc_rel = fetch_latest_gitcode_release(timeout, opener)
-    except UpdateError as exc:
-        gc_err = exc
-    if gc_rel is not None and is_newer_version(gc_rel.version, cur):
-        return gc_rel
-    try:
-        gh_rel = _fetch_github_api(GITHUB_API_URL, timeout, opener)
-    except UpdateError as gh_err:
-        if gc_rel is not None:
-            return gc_rel
-        if gc_err is not None and gc_err.kind == "network" and gh_err.kind == "network":
-            raise UpdateError("无法连接更新源（GitHub / GitCode），请检查网络或代理",
-                              "network") from gh_err
-        if gc_err is not None and gc_err.kind == "no_release" and gh_err.kind == "no_release":
-            raise UpdateError("GitCode 与 GitHub 均暂无已发布的版本", "no_release") from gh_err
-        if gh_err.kind != "no_release":
-            raise gh_err
-        raise gc_err
-    if gc_rel is not None and is_newer_version(gc_rel.version, gh_rel.version):
-        return gc_rel
-    return gh_rel
+    return _fetch_auto(current_version or get_current_version(), timeout, opener)
 
 
 # ---------------------------------------------------------------------------
@@ -476,7 +603,7 @@ class UpdateManager:
                  target_exe: str | None = None, target_pid: int | None = None,
                  restart_args=None, source: str | None = None):
         self.api_url = api_url or os.environ.get(UPDATE_API_ENV)
-        self.source = str(source or os.environ.get(UPDATE_SOURCE_ENV) or "auto").strip().lower()
+        self.source = normalize_update_source(source)
         self.timeout = float(timeout)
         self._current_version = (clean_version(current_version)
                                  if current_version else get_current_version())
@@ -529,6 +656,14 @@ class UpdateManager:
     @property
     def can_self_update(self) -> bool:
         return self._can_self_update
+
+    def set_source(self, source):
+        """切换更新源（auto / gitcode / github），下次检查生效；环境变量仍可强制覆盖。"""
+        self.source = normalize_update_source(source)
+
+    def effective_source(self) -> str:
+        """实际生效的更新源：环境变量 QUICKFINGER_UPDATE_SOURCE 优先于设置项。"""
+        return normalize_update_source(os.environ.get(UPDATE_SOURCE_ENV) or self.source)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -624,7 +759,7 @@ class UpdateManager:
     def _run_check_flow(self) -> dict:
         try:
             release = fetch_latest_release(self.api_url, timeout=self.timeout,
-                                           opener=self._opener, source=self.source,
+                                           opener=self._opener, source=self.effective_source(),
                                            current_version=self._current_version)
         except UpdateError as exc:
             with self._lock:

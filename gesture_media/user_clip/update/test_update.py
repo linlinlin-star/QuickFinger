@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""软件更新：版本比较 / GitHub Release 解析 / 检查下载校验流程 / 面板与托盘入口测试。"""
+"""软件更新：版本比较 / GitHub & GitCode Release 解析 / 检查下载校验流程 / 自动选源测速 / 面板与托盘入口测试。"""
 
 import hashlib
 import http.server
@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 
 import cv2
@@ -46,13 +47,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     rate_limited = False
     gitcode_payload = []
     gitcode_status = 200
+    gitcode_delay = 0.0
+    latest_delay = 0.0
+    requests = []
 
     def log_message(self, fmt, *args):
         return
 
     def do_GET(self):
         cls = self.__class__
+        cls.requests.append(self.path)
         if self.path.startswith("/gitcode/releases"):
+            if cls.gitcode_delay:
+                time.sleep(cls.gitcode_delay)
             body = json.dumps(cls.gitcode_payload).encode("utf-8")
             self.send_response(cls.gitcode_status)
             self.send_header("Content-Type", "application/json")
@@ -61,6 +68,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path.startswith("/releases/latest"):
+            if cls.latest_delay:
+                time.sleep(cls.latest_delay)
             body = json.dumps(cls.payload).encode("utf-8")
             self.send_response(cls.latest_status)
             self.send_header("Content-Type", "application/json")
@@ -561,6 +570,9 @@ def main():
                   f"{snap['state']} {gc_path} {snap.get('message')}")
 
             def auto_check(current="0.1.0", tag_suffix="a"):
+                up.reset_source_probe_cache()
+                _Handler.gitcode_delay = 0.0
+                _Handler.latest_delay = 0.0
                 m = up.UpdateManager(api_url=None, source="auto", timeout=3.0,
                                      current_version=current, frozen=False,
                                      temp_dir=os.path.join(tmp, "updates_auto_" + tag_suffix),
@@ -656,6 +668,142 @@ def main():
                   "GitCode" in tr1 and "HTTP 500" in tr2 and "update source" in tr3
                   and "download server" in tr4,
                   f"{tr1} | {tr2} | {tr3} | {tr4}")
+
+            print("== T6 自动选源测速 / 缓存 / 回落 / 运行期切换 ==")
+            check("T6g", "normalize_update_source 归一化别名与非法值",
+                  up.normalize_update_source("gitcode") == "gitcode"
+                  and up.normalize_update_source("GitHub") == "github"
+                  and up.normalize_update_source("atomgit") == "gitcode"
+                  and up.normalize_update_source("gh") == "github"
+                  and up.normalize_update_source("cn") == "gitcode"
+                  and up.normalize_update_source("bogus") == "auto"
+                  and up.normalize_update_source(None) == "auto")
+
+            # (1) 固定单源不测速、不请求另一个源
+            _Handler.gitcode_delay = 0.0
+            _Handler.latest_delay = 0.0
+            up.reset_source_probe_cache()
+            _Handler.requests = []
+            forced_mgr = up.UpdateManager(api_url=None, source="gitcode", timeout=3.0,
+                                          current_version="0.1.0", frozen=False,
+                                          temp_dir=os.path.join(tmp, "updates_forced_gc"),
+                                          opener=opener, open_url=[])
+            snap = forced_mgr.check()
+            forced_paths = list(_Handler.requests)
+            check("T6a", "source=gitcode 不测速也不请求 GitHub",
+                  snap["state"] == "available" and snap["latest_version"] == "0.10.0"
+                  and forced_paths and all(p.startswith("/gitcode/releases") for p in forced_paths),
+                  f"{snap.get('latest_version')} {forced_paths}")
+
+            # (2) GitCode 更快 -> 首选 GitCode；结果缓存命中后不再重复测速，也不再请求较慢的 GitHub
+            up.reset_source_probe_cache()
+            _Handler.gitcode_delay = 0.0
+            _Handler.latest_delay = 0.25
+            pref1 = up.probe_preferred_source(timeout=1.5, opener=opener)
+            _Handler.requests = []
+            pref2 = up.probe_preferred_source(timeout=1.5, opener=opener)
+            cached_no_request = (_Handler.requests == [])
+            set_release("v0.20.0", [win_asset(asset_exe)])
+            _Handler.requests = []
+            mgr_gc = up.UpdateManager(api_url=None, source="auto", timeout=3.0,
+                                      current_version="0.1.0", frozen=False,
+                                      temp_dir=os.path.join(tmp, "updates_probe_gc"),
+                                      opener=opener, open_url=[])
+            snap = mgr_gc.check()
+            gc_paths = list(_Handler.requests)
+            check("T6b", "auto 实测优先更快的 GitCode，缓存命中不重复测速、不请求 GitHub",
+                  pref1 == "gitcode" and pref2 == "gitcode" and cached_no_request
+                  and snap["state"] == "available" and snap["latest_version"] == "0.10.0"
+                  and snap["html_url"].startswith(up.GITCODE_RELEASES_URL)
+                  and gc_paths == ["/gitcode/releases"],
+                  f"pref={pref1}/{pref2} cached_no_request={cached_no_request} "
+                  f"ver={snap.get('latest_version')} paths={gc_paths}")
+
+            # (3) GitHub 更快 -> 首选 GitHub（即使 GitCode 也有比当前更新的版本）
+            up.reset_source_probe_cache()
+            _Handler.gitcode_delay = 0.25
+            _Handler.latest_delay = 0.0
+            pref_gh = up.probe_preferred_source(timeout=1.5, opener=opener)
+            set_release("v0.12.0", [win_asset(asset_exe)])
+            _Handler.requests = []
+            mgr_gh = up.UpdateManager(api_url=None, source="auto", timeout=3.0,
+                                      current_version="0.1.0", frozen=False,
+                                      temp_dir=os.path.join(tmp, "updates_probe_gh"),
+                                      opener=opener, open_url=[])
+            snap = mgr_gh.check()
+            gh_paths = list(_Handler.requests)
+            check("T6c", "auto 实测优先更快的 GitHub",
+                  pref_gh == "github" and snap["state"] == "available"
+                  and snap["latest_version"] == "0.12.0"
+                  and snap["html_url"].startswith("https://github.com/")
+                  and gh_paths == ["/releases/latest"],   # 命中缓存，只请求了 GitHub
+                  f"pref={pref_gh} ver={snap.get('latest_version')} paths={gh_paths}")
+
+            # (4) 缓存首选 GitHub 但 GitHub 请求失败 -> 自动回落 GitCode
+            _Handler.latest_status = 500
+            _Handler.requests = []
+            mgr_fb = up.UpdateManager(api_url=None, source="auto", timeout=3.0,
+                                      current_version="0.1.0", frozen=False,
+                                      temp_dir=os.path.join(tmp, "updates_probe_fb"),
+                                      opener=opener, open_url=[])
+            snap = mgr_fb.check()
+            fb_paths = list(_Handler.requests)
+            _Handler.latest_status = 200
+            check("T6d", "首选 GitHub 请求失败时自动回落 GitCode",
+                  snap["state"] == "available" and snap["latest_version"] == "0.10.0"
+                  and snap["html_url"].startswith(up.GITCODE_RELEASES_URL)
+                  and "/gitcode/releases" in fb_paths,
+                  f"{snap['state']} {snap.get('latest_version')} {fb_paths}")
+
+            # (5) 探测缓存过期后重新测速（延迟快慢互换 -> 首选切换）
+            up.reset_source_probe_cache()
+            _Handler.gitcode_delay = 0.0
+            _Handler.latest_delay = 0.25
+            pref_before = up.probe_preferred_source(timeout=1.5, opener=opener)
+            old_ttl = up.PROBE_CACHE_TTL
+            try:
+                up.PROBE_CACHE_TTL = 0.05
+                up.reset_source_probe_cache()
+                _Handler.gitcode_delay = 0.0
+                _Handler.latest_delay = 0.25
+                up.probe_preferred_source(timeout=1.5, opener=opener)
+                _Handler.gitcode_delay = 0.25
+                _Handler.latest_delay = 0.0
+                time.sleep(0.12)
+                pref_after = up.probe_preferred_source(timeout=1.5, opener=opener)
+            finally:
+                up.PROBE_CACHE_TTL = old_ttl
+            _Handler.gitcode_delay = 0.0
+            _Handler.latest_delay = 0.0
+            check("T6e", "探测结果缓存 PROBE_CACHE_TTL 过期后重新测速并切换首选源",
+                  pref_before == "gitcode" and pref_after == "github",
+                  f"before={pref_before} after={pref_after}")
+
+            # (6) UpdateManager.set_source 运行期切换 + 环境变量优先
+            up.reset_source_probe_cache()
+            _Handler.gitcode_delay = 0.0
+            _Handler.latest_delay = 0.0
+            set_release("v0.25.0", [win_asset(asset_exe)])
+            dyn_mgr = up.UpdateManager(api_url=None, source="auto", timeout=3.0,
+                                       current_version="0.1.0", frozen=False,
+                                       temp_dir=os.path.join(tmp, "updates_set_source"),
+                                       opener=opener, open_url=[])
+            dyn_mgr.set_source("gitcode")
+            snap_a = dyn_mgr.check()
+            dyn_mgr.set_source("github")
+            snap_b = dyn_mgr.check()
+            os.environ[up.UPDATE_SOURCE_ENV] = "gitcode"
+            env_eff = dyn_mgr.effective_source()
+            snap_c = dyn_mgr.check()
+            os.environ.pop(up.UPDATE_SOURCE_ENV, None)
+            eff_after = dyn_mgr.effective_source()
+            check("T6f", "UpdateManager.set_source 立即生效，环境变量优先于设置项",
+                  snap_a["latest_version"] == "0.10.0" and snap_b["latest_version"] == "0.25.0"
+                  and env_eff == "gitcode" and snap_c["latest_version"] == "0.10.0"
+                  and eff_after == "github",
+                  f"{snap_a.get('latest_version')}/{snap_b.get('latest_version')}/"
+                  f"{snap_c.get('latest_version')} env={env_eff} after={eff_after}")
+
         finally:
             up.GITHUB_API_URL, up.GITHUB_ATOM_URL, up.GITCODE_API_URL = old_gh_api, old_gh_atom, old_gc_api
             if old_env_api is not None:

@@ -12,7 +12,7 @@ QuickFinger 是一个基于 MediaPipe Gesture Recognizer 与手部 21 关键点�
 - **`QuickFinger-Setup-v*.exe`（推荐，安装向导）** — 中文安装向导，欢迎页与完成页使用 QuickFinger 项目图标风格的侧边图。安装时可在“选择目标位置”页面自定义安装目录（默认 `%LocalAppData%\Programs\QuickFinger`，无需管理员权限），并创建开始菜单快捷方式、可选的桌面快捷方式和卸载程序。安装完成后默认最小化到系统托盘并直接接入手势控制，可从托盘菜单打开控制面板。
 - **`quickefiger-windows.exe`（便携版）** — 单文件可执行程序，放到任意可写目录即可双击运行，无需安装。
 
-个人设置与校准数据保存在 `%AppData%\QuickFinger`。内置更新功能会从 GitCode Releases 或 GitHub Releases 获取最新版（默认自动：GitCode 有比当前更新的正式版就直接用它，否则回落到 GitHub；也可用环境变量 `QUICKFINGER_UPDATE_SOURCE=gitcode` 或 `github` 固定更新源），并替换安装目录里的 `QuickFinger.exe`，因此使用默认的用户目录（或其他可写目录）可自动更新；如果自定义到 `Program Files` 等受保护目录，更新时会提示手动下载安装包。卸载程序不会删除个人设置。
+个人设置与校准数据保存在 `%AppData%\QuickFinger`。内置更新功能会从 GitCode Releases 或 GitHub Releases 获取最新版（默认自动：并发实测两边的 Releases 接口，优先向响应更快且可达的一方取更新，首选源没有比当前更新的版本或失败时自动回落另一方；也可用环境变量 `QUICKFINGER_UPDATE_SOURCE=gitcode` 或 `github` 强制指定更新源），并替换安装目录里的 `QuickFinger.exe`，因此使用默认的用户目录（或其他可写目录）可自动更新；如果自定义到 `Program Files` 等受保护目录，更新时会提示手动下载安装包。卸载程序不会删除个人设置。
 
 ## 构建与打包
 
