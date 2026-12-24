@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
 """捏合松开（拇指+食指分开）后状态残留修复的仿真测试。
 
-背景：实机日志（outputs/_live_dynamic.log，2026-12-24 14:38 会话，3257 个 pinch 帧）显示
+背景：实机日志（2026-12-24 14:38 与后续带 d48_iso 的会话）显示
   - raw=pinch 里约 9.5% 的帧 d48 已在 0.45~0.55（手指明显分开仍在滞回带内）；
-  - 松开时 raw 在 None / two_finger 之间逐帧交替（17 个 pinch 段出现 115 次切换，最长 7 帧
-    stable 仍是 pinch 而 d48 已 0.66~0.84）——旧去抖按“精确标签连续 2 帧”计数，永远凑不齐。
+  - 松开时 raw 在 None / two_finger 之间逐帧交替，旧去抖按“精确标签连续 2 帧”计数永远凑不齐；
+  - 用户“松开”的实际姿态（食指伸直+拇指张开悬停）：d48≈0.41 仍 < 进入门限 0.45，但各向同性
+    d48_iso≈0.52~0.58，恰好压在旧保持阈值 0.55 上，导致退出后又被锁回捏合。
 修复（run_dynamic_control.py）：
   1) 捏合距离改用各向同性 d48_iso（x*宽高比），消除 16:9 下横向分开被压缩 9/16；
-  2) 退出捏合按二值去抖：连续 2 帧 raw != "pinch" 即退出（None/two_finger 怎样交替都累计）。
+  2) 进入：d48 < 0.45 且 d48_iso < PINCH_RATIO_ON_ISO(0.45)；保持：d48_iso < PINCH_RATIO_OFF(0.50)
+     （实机真捏合 d48_iso p99≈0.31/最大 0.35、素材最大 0.41；松开悬停 0.52~0.58，阈值落在空带）；
+  3) 退出捏合按二值去抖：连续 2 帧 raw != "pinch" 且 d48_iso >= PINCH_RATIO_OFF 即退出
+     （None/two_finger 怎样交替都累计；d48_iso 仍小的两位数抖动不计数，不打断真捏合）。
 
 本测试用 gesture_media 图片关键点拼时间序列喂 DynamicMouseController.update()，验证：
   T1 捏合稳定进入并可移动指针（基线）
@@ -17,6 +21,8 @@
   T5 松开后稳定双指 3 帧仍能正常进入 two_finger
   T6 d48_iso 为各向同性距离（960x540 下与手算一致；张开手掌 iso > d48）
   T6b 真捏合中 raw 被 two_strong 判成 two_finger（指尖仍靠拢）2 帧不误退 pinch
+  T8 实机“松开悬停位”（d48<0.45 但 d48_iso≈0.54）：2 帧内退出 pinch，且之后 10 帧不会重新锁回
+  T9 滞回带（d48_iso≈0.47，介于进入 0.45 与保持 0.50 之间）：保持期不误退，退出后不重新进入
 """
 import os, sys, json, math
 
@@ -69,6 +75,20 @@ class Seq:
 
 def acts(ctrl, name):
     return [a for a in ctrl.action_log if a["action"] == name]
+
+
+def thumb_scaled(lms, target_iso):
+    """把拇指尖 lms[4] 沿 [8]→[4] 方向移到指定的各向同性 d48_iso（其余关键点不变），
+    用于复现实机“松开悬停位”（d48 仍小、d48_iso 偏大）与滞回带手型。"""
+    c = dmc.DynamicMouseController(dmc.DryRunBackend(SW, SH), SW, SH)
+    c.set_frame_size(W, H)
+    _, m0 = c.detect_pose(lms)
+    t = target_iso / max(m0["d48_iso"], 1e-6)
+    out = [list(p) for p in lms]
+    out[4] = [lms[8][0] + t * (lms[4][0] - lms[8][0]),
+              lms[8][1] + t * (lms[4][1] - lms[8][1]),
+              lms[4][2]]
+    return [tuple(p) for p in out]
 
 
 fails = []
@@ -170,6 +190,41 @@ def main():
     check("T6c 张开手掌 d48_iso > d48（横向分量被 16:9 放大）",
           m["d48_iso"] > m["d48"] + 0.1,
           f"d48={m['d48']:.3f} d48_iso={m['d48_iso']:.3f}")
+
+    # ---- T8: 实机“松开悬停位”（d48<0.45 但 d48_iso≈0.54）→ 2 帧退出且不再锁回 pinch ----
+    C = dmc.DynamicMouseController
+    hover = thumb_scaled(LM["open_palm"], 0.54)
+    s = Seq()
+    s.feed(LM["pinch"], 10)
+    assert s.ctrl.stable_pose == "pinch"
+    _, mh = s.ctrl.detect_pose(hover)
+    check("T8a 悬停位 d48<进入门限 而 d48_iso 超过保持阈值",
+          mh["d48"] < C.PINCH_RATIO_ON and mh["d48_iso"] > C.PINCH_RATIO_OFF,
+          f"d48={mh['d48']:.3f} d48_iso={mh['d48_iso']:.3f}")
+    s.feed(hover, 2)
+    after2 = s.ctrl.stable_pose
+    s.feed(hover, 10)
+    check("T8b 松开悬停位 2 帧退出 pinch 且之后 10 帧不重新锁回",
+          after2 == "None" and s.ctrl.stable_pose == "None"
+          and len(acts(s.ctrl, "pinch_end")) == 1 and s.ctrl.raw_pose == "None",
+          f"2帧后={after2} 12帧后={s.ctrl.stable_pose} raw={s.ctrl.raw_pose} "
+          f"pinch_end={len(acts(s.ctrl, 'pinch_end'))}")
+
+    # ---- T9: 滞回带（0.45 < d48_iso≈0.47 < 0.50）：保持期不误退，退出后不重新进入 ----
+    band = thumb_scaled(LM["pinch"], 0.47)
+    s = Seq()
+    s.feed(LM["pinch"], 10)
+    _, mb = s.ctrl.detect_pose(band)
+    s.feed(band, 5)
+    check("T9a 滞回带内保持期不误退（iso 0.47 < 保持阈值 0.50）",
+          s.ctrl.stable_pose == "pinch" and len(acts(s.ctrl, "pinch_end")) == 0,
+          f"iso={mb['d48_iso']:.3f} stable={s.ctrl.stable_pose} raw={s.ctrl.raw_pose}")
+    s.feed(hover, 3)
+    b_after = s.ctrl.stable_pose
+    s.feed(band, 6)
+    check("T9b 滞回带手型在退出后不会重新进入 pinch（进入需 iso < 0.45）",
+          b_after == "None" and s.ctrl.stable_pose == "None" and s.ctrl.raw_pose == "None",
+          f"退出后={b_after} 再喂滞回带6帧={s.ctrl.stable_pose} raw={s.ctrl.raw_pose}")
 
     print("\n===== 汇总 =====")
     print("FAILS:", fails if fails else "无（全部通过）")

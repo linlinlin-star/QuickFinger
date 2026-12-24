@@ -981,7 +981,11 @@ class DynamicMouseController:
     # 素材标定（gesture_media）：pinch 素材 d48 最高 0.42、r8 最低 1.49；
     # 原 0.40 / 1.05 会漏掉边缘帧，同时把 pointing_up 动画里手指尚未完全伸直的帧误判成捏合。
     PINCH_RATIO_ON = 0.45
-    PINCH_RATIO_OFF = 0.55
+    # 进入捏合还要求各向同性 d48_iso < 0.45（实机标定：真捏合 d48_iso p99≈0.31、最大 0.35，素材最大 0.41；
+    # 松手时“食指伸直+拇指张开”的悬停位 d48≈0.41 仍 < 0.45 但 d48_iso≈0.52~0.58，加此门限后松开位不会重新锁回捏合）
+    PINCH_RATIO_ON_ISO = 0.45
+    # 保持期按各向同性 d48_iso：0.50 位于“真捏合最大 0.35~0.41”与“松开悬停 0.52~0.58”之间的空带
+    PINCH_RATIO_OFF = 0.50
     PINCH_REACH_ON = 1.15
     PINCH_REACH_OFF = 1.00
 
@@ -1554,8 +1558,9 @@ class DynamicMouseController:
 
         # 1) 拇指+食指捏合，但先排除“食指+中指明显伸直并拢”的双指手势，以及“五指聚拢”手型：
         #    做双指滚动时拇指常会靠近/碰到食指，若只看 d48 会被误判成捏合去移动鼠标。
-        #    进入仍用原 d48（标定不变，避免竖屏/手横放等姿态新蹭出 pinch 误判）；
-        #    松开（保持期）改用各向同性 d48_iso：拇指-食指横向分开不再被 16:9 压缩，分开即退。
+        #    进入：原 d48 < 0.45 且各向同性 d48_iso < 0.45（实机松开悬停位 d48≈0.41 会从原门限混进来，
+        #          但 d48_iso≈0.52~0.58，加上 iso 门限后松开的悬停位/半松位不会再被锁回捏合）；
+        #    保持：各向同性 d48_iso < 0.50（松开悬停 0.52~0.58 必然退出，真捏合 ≤0.41 远离边界）。
         r8_r12_ratio = r8 / max(r12, 1e-6)
         two_strong = (r8 > self.TWO_STRONG_REACH and r12 > self.TWO_STRONG_REACH
                       and sep_ratio < self.TWO_STRONG_SEP
@@ -1565,7 +1570,8 @@ class DynamicMouseController:
             pinch = (d48_iso < self.PINCH_RATIO_OFF and r8 > self.PINCH_REACH_OFF
                      and not two_strong and not gathered)
         else:
-            pinch = (d48 < self.PINCH_RATIO_ON and r8 > self.PINCH_REACH_ON
+            pinch = (d48 < self.PINCH_RATIO_ON and d48_iso < self.PINCH_RATIO_ON_ISO
+                     and r8 > self.PINCH_REACH_ON
                      and not two_strong and not gathered)
         if pinch:
             return "pinch", metrics

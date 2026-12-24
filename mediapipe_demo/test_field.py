@@ -875,11 +875,13 @@ def render_diag(ctrl, sga, info, frame_idx: int, fps: float, latency: float) -> 
     y += 19
 
     pinch_hold = (ctrl.stable_pose == "pinch")
-    d48_th = ctrl.PINCH_RATIO_OFF if pinch_hold else ctrl.PINCH_RATIO_ON
     r8p_th = ctrl.PINCH_REACH_OFF if pinch_hold else ctrl.PINCH_REACH_ON
-    d.text((18, y), "捏合" + ("（保持阈值）" if pinch_hold else "（进入阈值）"), font=f10, fill=DIM)
+    d.text((18, y), "捏合" + ("（保持阈值 d48_iso）" if pinch_hold else "（进入阈值 d48）"), font=f10, fill=DIM)
     y += 17
-    _metric_row(d, y, "d48", m.get("d48"), 1.0, d48_th, "lt")
+    if pinch_hold:
+        _metric_row(d, y, "d48_iso", m.get("d48_iso"), 1.0, ctrl.PINCH_RATIO_OFF, "lt")
+    else:
+        _metric_row(d, y, "d48", m.get("d48"), 1.0, ctrl.PINCH_RATIO_ON, "lt")
     y += 22
     _metric_row(d, y, "r8", m.get("r8"), 2.4, r8p_th, "gt")
     y += 24
@@ -957,6 +959,7 @@ def render_diag(ctrl, sga, info, frame_idx: int, fps: float, latency: float) -> 
             d.text((18, y), f"内置 {sga.stable} 未映射 → 不会触发动作（仅识别）", font=f11, fill=AMBER)
             y += 19
         p1 = _tok(m.get("d48"), ctrl.PINCH_RATIO_ON, "lt")
+        p1b = _tok(m.get("d48_iso"), ctrl.PINCH_RATIO_ON_ISO, "lt")
         p2 = _tok(m.get("r8"), ctrl.PINCH_REACH_ON, "gt")
         two_strong_now = False
         if m.get("r8") is not None and m.get("r12") is not None and ring_ratio is not None:
@@ -967,9 +970,10 @@ def render_diag(ctrl, sga, info, frame_idx: int, fps: float, latency: float) -> 
         p3_ok = not two_strong_now
         segs = [("捏合  ", MUTED),
                 (f"d48 {p1[1]}", good_c if p1[0] else bad_c), ("  ", MUTED),
+                (f"iso {p1b[1]}", good_c if p1b[0] else bad_c), ("  ", MUTED),
                 (f"r8 {p2[1]}", good_c if p2[0] else bad_c), ("  ", MUTED),
                 ("非强双指√" if p3_ok else "被强双指拦截", good_c if p3_ok else bad_c), ("  ", MUTED),
-                (f"({int(p1[0]) + int(p2[0]) + int(p3_ok)}/3 满足)", DIM)]
+                (f"({int(p1[0]) + int(p1b[0]) + int(p2[0]) + int(p3_ok)}/4 满足)", DIM)]
         draw_segments(d, 18, y, segs, f11, MUTED)
         y += 19
 
