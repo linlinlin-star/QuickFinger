@@ -135,6 +135,21 @@ def main():
         ok_imgs = False
     check("P3c", "安装向导图片存在且尺寸符合 Inno（左侧 164x314、右上 55x55）", ok_imgs)
 
+    print("== P4 Release 更新说明 ==")
+    notes_path = os.path.join(REPO, "docs", "release-notes", "v0.0.4.md")
+    notes = open(notes_path, encoding="utf-8").read() if os.path.exists(notes_path) else ""
+    check("P4a", "v0.0.4 Release 更新说明存在，包含模式内调节方式说明",
+          all(k in notes for k in ("音量", "亮度", "缩放", "拇指 + 食指捏合", "拉开", "松开立即停止")),
+          f"len={len(notes)}")
+    wf_path = os.path.join(REPO, ".github", "workflows", "release.yml")
+    wf = open(wf_path, encoding="utf-8").read() if os.path.exists(wf_path) else ""
+    check("P4b", "Release 工作流从 docs/release-notes/<tag>.md 写入更新说明，并同步导出给 GitCode",
+          "docs/release-notes/${TAG}.md" in wf
+          and "gh release edit" in wf and "--notes-file" in wf
+          and wf.index("Apply curated release notes") < wf.index("Export release notes")
+          and wf.index("Export release notes") < wf.index("Publish to GitCode Release"),
+          f"len={len(wf)}")
+
     print("\n===== 汇总 =====")
     print("FAILS:", "无（全部通过）" if not FAILS else FAILS)
     return 1 if FAILS else 0

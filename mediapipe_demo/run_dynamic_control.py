@@ -3678,6 +3678,13 @@ CAPSULE_SWIPE_TEXT = {
     "left": "向左滚动",
     "right": "向右滚动",
 }
+# 双指滚动按方向切换图标：未滑动/向上复用 two_fingers，其余方向用旋转后的对应图标
+CAPSULE_SWIPE_ICONS = {
+    "up": "two_fingers",
+    "down": "two_fingers_down",
+    "left": "two_fingers_left",
+    "right": "two_fingers_right",
+}
 CAPSULE_STATIC_INFO = {
     "Thumb_Up": ("thumb_up", "左键双击"),
     "Victory": ("victory", "左键单击"),
@@ -3780,7 +3787,8 @@ def capsule_display_state(controller, lang: str = "zh"):
         return _cap("pinch", "移动指针", None)
     if pose == "two_finger":
         direction = getattr(controller, "_swipe_direction", None)
-        return _cap("two_fingers", CAPSULE_SWIPE_TEXT.get(direction, "双指滚动"), None)
+        icon_key = CAPSULE_SWIPE_ICONS.get(direction, "two_fingers")
+        return _cap(icon_key, CAPSULE_SWIPE_TEXT.get(direction, "双指滚动"), None)
 
     hold_g = getattr(controller, "_hold_gesture", None)
     if hold_g in CAPSULE_HOLD_INFO:

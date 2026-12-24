@@ -90,6 +90,20 @@ jobs:
             gh release create "$TAG" release/* --title "$TAG" --generate-notes --repo "$REPO"
           fi
 
+      - name: Apply curated release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          notes_file="docs/release-notes/${TAG}.md"
+          if [ -f "$notes_file" ]; then
+            gh release edit "$TAG" --repo "$REPO" --notes-file "$notes_file"
+            echo "已使用 $notes_file 作为 Release 更新说明"
+          else
+            echo "未找到 $notes_file，保留自动生成的更新说明"
+          fi
+
       - name: Export release notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -154,7 +154,7 @@ def main():
               dmc.capsule_display_state(fake_ctrl(), "en") == ("ready", "Ready", None)
               and dmc.capsule_display_state(fake_ctrl(stable_pose="pinch"), "en") == ("pinch", "Cursor", None)
               and dmc.capsule_display_state(fake_ctrl(stable_pose="two_finger", _swipe_direction="down"), "en")
-              == ("two_fingers", "Scroll down", None))
+              == ("two_fingers_down", "Scroll down", None))
         check("T3b", "音量模式 / 音量 + / 退出音量",
               dmc.capsule_display_state(fake_ctrl(volume_mode=True), "en") == ("volume", "Volume mode", None)
               and dmc.capsule_display_state(fake_ctrl(volume_mode=True, clock=10.0, last_volume_time=10.0,

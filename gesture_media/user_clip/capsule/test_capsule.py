@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 
 import cv2
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -137,11 +138,23 @@ def main():
         check("T2e", "再次点击关闭悬浮胶囊", settings.get("capsule_enabled") is False)
 
         print("== T3 胶囊渲染：全尺寸 / 小尺寸仅图标 / 长按光圈 ==")
-        names = ["ready", "pinch", "two_fingers", "five_pinch", "thumb_up", "thumb_down",
+        names = ["ready", "pinch", "two_fingers", "two_fingers_down", "two_fingers_left",
+                 "two_fingers_right", "five_pinch", "thumb_up", "thumb_down",
                  "victory", "iloveyou", "open_palm", "closed_fist"]
         check("T3a", "手势图标资产齐全",
               all(os.path.isfile(os.path.join(ICON_DIR, n + ".png")) for n in names),
               f"dir={ICON_DIR}")
+        dir_icons_ok = True
+        for n in ("two_fingers_down", "two_fingers_left", "two_fingers_right"):
+            try:
+                with Image.open(os.path.join(ICON_DIR, n + ".png")) as im:
+                    rgba = im.convert("RGBA")
+                    corners = [rgba.getpixel(xy)[3] for xy in ((0, 0), (127, 0), (0, 127), (127, 127))]
+                    dir_icons_ok = dir_icons_ok and im.size == (128, 128) and corners == [0, 0, 0, 0] \
+                        and rgba.getpixel((64, 64))[3] > 200
+            except Exception:
+                dir_icons_ok = False
+        check("T3a2", "双指方向图标为 128x128 透明底圆形图标", dir_icons_ok)
         cache = {}
         full = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 1.0, cache)
         full2 = fc.render_capsule(ICON_DIR, "pinch", "移动指针", None, 1.0, cache)
@@ -182,10 +195,12 @@ def main():
               == ("five_pinch", "按住拖动", None))
         dirs_ok = all(
             st(fake_ctrl(stable_pose="two_finger", _swipe_direction=d))[:2]
-            == ("two_fingers", txt)
-            for d, txt in (("up", "向上滚动"), ("down", "向下滚动"),
-                           ("left", "向左滚动"), ("right", "向右滚动")))
-        check("T4d", "双指四向滚动名称", dirs_ok)
+            == (icon, txt)
+            for d, icon, txt in (("up", "two_fingers", "向上滚动"),
+                                 ("down", "two_fingers_down", "向下滚动"),
+                                 ("left", "two_fingers_left", "向左滚动"),
+                                 ("right", "two_fingers_right", "向右滚动")))
+        check("T4d", "双指四向滚动名称与方向图标", dirs_ok)
         check("T4e", "双指未滑动的名称",
               st(fake_ctrl(stable_pose="two_finger", _swipe_direction=None))[:2]
               == ("two_fingers", "双指滚动"))
