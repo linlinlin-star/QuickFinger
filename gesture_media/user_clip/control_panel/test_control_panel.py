@@ -198,22 +198,21 @@ def main():
           f"tab={seq_backend.counts.get('win_tab', 0)} fist={seq_backend.counts.get('win_d', 0)}")
     ctrl._hold_gesture = None
 
-    print("== T3 四个开关：点击切换、控制器生效、中止进行中动作、持久化 ==")
-    for key in ("five_pinch_enabled", "zoom_gate_enabled"):
-        r = panel._toggle_rects[key]
-        cx, cy = (r[0] + r[2]) // 2, (r[1] + r[3]) // 2
-        before = settings.get(key)
-        panel.on_mouse(cv2.EVENT_LBUTTONDOWN, cx, cy, 1, None)
-        panel.on_mouse(cv2.EVENT_LBUTTONUP, cx, cy, 0, None)
-        attr = "FIVE_PINCH_ENABLED" if key == "five_pinch_enabled" else "STATIC_ZOOM_GATE"
-        ok_off = (settings.get(key) is (not before) and bool(getattr(ctrl, attr)) is (not before)
-                  and disk(key) is (not before))
-        panel.on_mouse(cv2.EVENT_LBUTTONDOWN, cx, cy, 1, None)
-        panel.on_mouse(cv2.EVENT_LBUTTONUP, cx, cy, 0, None)
-        ok_on = (settings.get(key) is before and bool(getattr(ctrl, attr)) is before
-                 and disk(key) is before)
-        check("T3." + key, f"开关 [{key}] 点击切换并同步控制器+磁盘", ok_off and ok_on,
-              f"{before}->{not before}")
+    print("== T3 五指捏合开关：点击切换、控制器生效、中止进行中动作、持久化 ==")
+    key = "five_pinch_enabled"
+    r = panel._toggle_rects[key]
+    cx, cy = (r[0] + r[2]) // 2, (r[1] + r[3]) // 2
+    before = settings.get(key)
+    panel.on_mouse(cv2.EVENT_LBUTTONDOWN, cx, cy, 1, None)
+    panel.on_mouse(cv2.EVENT_LBUTTONUP, cx, cy, 0, None)
+    ok_off = (settings.get(key) is (not before) and bool(ctrl.FIVE_PINCH_ENABLED) is (not before)
+              and disk(key) is (not before))
+    panel.on_mouse(cv2.EVENT_LBUTTONDOWN, cx, cy, 1, None)
+    panel.on_mouse(cv2.EVENT_LBUTTONUP, cx, cy, 0, None)
+    ok_on = (settings.get(key) is before and bool(ctrl.FIVE_PINCH_ENABLED) is before
+             and disk(key) is before)
+    check("T3." + key, f"开关 [{key}] 点击切换并同步控制器+磁盘", ok_off and ok_on,
+          f"{before}->{not before}")
     # 关闭五指捏合时释放正在进行的拖动
     stopped = []
     ctrl._drag_active = True
@@ -225,19 +224,6 @@ def main():
     ctrl._stop_drag = orig_stop_drag
     ctrl._drag_active = False
     check("T3c", "关闭五指捏合时中止进行中的拖动", bool(stopped), str(stopped))
-    panel.on_mouse(cv2.EVENT_LBUTTONDOWN, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2, 1, None)
-    panel.on_mouse(cv2.EVENT_LBUTTONUP, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2, 0, None)
-    # 关闭缩放校验时停止正在进行的缩放
-    ctrl._zoom_active = 1
-    orig_stop_zoom = ctrl._stop_zoom
-    ctrl._stop_zoom = lambda clock, reason="": stopped.append(("zoom", reason))
-    r = panel._toggle_rects["zoom_gate_enabled"]
-    panel.on_mouse(cv2.EVENT_LBUTTONDOWN, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2, 1, None)
-    panel.on_mouse(cv2.EVENT_LBUTTONUP, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2, 0, None)
-    ctrl._stop_zoom = orig_stop_zoom
-    ctrl._zoom_active = None
-    check("T3d", "关闭缩放几何校验时中止进行中的缩放",
-          any(x[0] == "zoom" for x in stopped), str(stopped))
     panel.on_mouse(cv2.EVENT_LBUTTONDOWN, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2, 1, None)
     panel.on_mouse(cv2.EVENT_LBUTTONUP, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2, 0, None)
     # 胶囊开关
@@ -336,11 +322,9 @@ def main():
                and abs(ctrl2.swipe_repeat_s - settings.get("swipe_repeat_s")) < 1e-9
                and abs(ctrl2.swipe_min_dist - settings.get("swipe_min_dist")) < 1e-9
                and abs(ctrl2.CLICK_COOLDOWN_S - settings.get("click_cooldown_s")) < 1e-9
-               and abs(ctrl2.ZOOM_REPEAT_S - settings.get("zoom_repeat_s")) < 1e-9
                and abs(ctrl2.OPEN_PALM_HOLD_S - settings.get("win_tab_hold_s")) < 1e-9
                and abs(ctrl2.CLOSED_FIST_HOLD_S - settings.get("win_d_hold_s")) < 1e-9
-               and ctrl2.FIVE_PINCH_ENABLED == settings.get("five_pinch_enabled")
-               and ctrl2.STATIC_ZOOM_GATE == settings.get("zoom_gate_enabled"))
+               and ctrl2.FIVE_PINCH_ENABLED == settings.get("five_pinch_enabled"))
     check("T5b", "重建面板后所有设置从磁盘恢复并应用到控制器",
           keys_match and applied, f"gain={ctrl2.gain}")
 
@@ -368,6 +352,7 @@ def main():
         rects.append(("toggle:" + k, panel._pad_rect(r, 6)))
     rects.append(("capsule", panel._pad_rect(panel._capsule_switch_rect, 6)))
     rects.append(("adaptive", panel._pad_rect(panel._adaptive_switch_rect, 6)))
+    rects.append(("volume_invert", panel._pad_rect(panel._volume_switch_rect, 6)))
     for k, r in panel._button_rects.items():
         rects.append(("button:" + k, panel._pad_rect(r, 4)))
     for name, r in rects:
@@ -382,7 +367,31 @@ def main():
                 details.append(f"overlap {rects[i][0]} {rects[j][0]}")
     check("T6a", "所有控件矩形均在面板内且命中区不重叠", all_ok, "; ".join(details[:5]))
     img = panel2.render(force=True)
-    check("T6b", "面板渲染 500x1200 BGR", img.shape == (cp.PANEL_H, cp.PANEL_W, 3), str(img.shape))
+    check("T6b", "面板默认渲染尺寸匹配常量", img.shape == (cp.PANEL_H, cp.PANEL_W, 3), str(img.shape))
+
+    print("== T7 窗口缩放、滚轮滚动与坐标映射 ==")
+    panel.set_view_size(400, 480)
+    img_small = panel.render(force=True)
+    panel._scroll_y = 0.0
+    check("T7a", "缩小窗口后渲染尺寸跟随视口",
+          img_small.shape == (480, 400, 3) and panel._max_scroll() > 0, str(img_small.shape))
+    panel._scroll_y = 0.0
+    panel.on_mouse(cv2.EVENT_MOUSEWHEEL, 200, 200, (-120 << 16), None)
+    check("T7b", "向下滚轮向下翻页", panel._scroll_y > 0, f"scroll={panel._scroll_y:.1f}")
+    row_g = panel._slider_rows["gain"]
+    panel._scroll_y = 0.0
+    target_lx = cp.SLIDER_X0 + ((2.05 - 0.4) / (3.0 - 0.4)) * (cp.SLIDER_X1 - cp.SLIDER_X0)
+    cx, cy = panel.to_client_point(target_lx, row_g["track_y"])
+    panel.on_mouse(cv2.EVENT_LBUTTONDOWN, cx, cy, 1, None)
+    panel.on_mouse(cv2.EVENT_LBUTTONUP, cx, cy, 0, None)
+    check("T7c", "小窗口下点击坐标映射正确",
+          abs(panel.settings.get("gain") - 2.05) < 1e-6, f"gain={panel.settings.get('gain')}")
+    panel.set_view_size(900, 700)
+    img_wide = panel.render(force=True)
+    check("T7d", "拉大窗口后渲染尺寸跟随视口",
+          img_wide.shape == (700, 900, 3), str(img_wide.shape))
+    panel.set_view_size(cp.PANEL_W, cp.PANEL_H)
+    panel._scroll_y = 0.0
 
     print("\n===== 汇总 =====")
     print("FAILS:", "无（全部通过）" if not FAILS else FAILS)

@@ -134,11 +134,15 @@ def main():
         check("T4c", "滚动步数滑块取整生效", ctrl2.swipe_steps == settings2.get("swipe_steps") == 9,
               f"steps={ctrl2.swipe_steps}")
         # 手势开关
-        tr = panel2._toggle_rects["zoom_gate_enabled"]
+        tr = panel2._toggle_rects["five_pinch_enabled"]
+        before_fp = ctrl2.FIVE_PINCH_ENABLED
         panel2.on_mouse(cv2.EVENT_LBUTTONDOWN, (tr[0] + tr[2]) // 2, (tr[1] + tr[3]) // 2, 1, None)
         panel2.on_mouse(cv2.EVENT_LBUTTONUP, (tr[0] + tr[2]) // 2, (tr[1] + tr[3]) // 2, 0, None)
-        check("T4d", "缩放几何校验开关实时生效",
-              ctrl2.STATIC_ZOOM_GATE is False and settings2.get("zoom_gate_enabled") is False)
+        check("T4d", "五指捏合开关实时生效",
+              ctrl2.FIVE_PINCH_ENABLED is (not before_fp)
+              and settings2.get("five_pinch_enabled") is (not before_fp))
+        panel2.on_mouse(cv2.EVENT_LBUTTONDOWN, (tr[0] + tr[2]) // 2, (tr[1] + tr[3]) // 2, 1, None)
+        panel2.on_mouse(cv2.EVENT_LBUTTONUP, (tr[0] + tr[2]) // 2, (tr[1] + tr[3]) // 2, 0, None)
         # 自适应开关
         sw = panel2._adaptive_switch_rect
         panel2.on_mouse(cv2.EVENT_LBUTTONDOWN, (sw[0] + sw[2]) // 2, (sw[1] + sw[3]) // 2, 1, None)

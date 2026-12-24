@@ -3275,9 +3275,24 @@ class FallbackHandDetector:
 # 标注 HUD
 # ---------------------------------------------------------------------------
 
+def _clamp01(v: float) -> float:
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+
+
+def _hud_guide_btn_rect(w: int, h: int):
+    """预览窗右上角手势说明按钮（图像像素坐标）。"""
+    s = w / 960.0
+    x1 = w - int(18 * s)
+    y0 = int(16 * s)
+    bw = int(34 * s)
+    pad = int(6 * s)
+    return (x1 - bw - pad, y0 - pad, x1 + pad, y0 + bw + pad)
+
+
 def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController,
                      frame_idx: int, fps_val: float, latency_ms: float,
-                     control_enabled: bool) -> np.ndarray:
+                     control_enabled: bool, show_guide: bool = False,
+                     debug_metrics: bool = False) -> np.ndarray:
     h, w = frame.shape[:2]
     # 以宽度为基准缩放界面（960x540 时 s=1，避免 540p 下文字过小）
     s = w / 960.0
@@ -3350,367 +3365,216 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     ov = Image.new("RGBA", pil.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
 
-    # ---- 左上：状态卡 ----
-    x0, y0 = int(18 * s), int(16 * s)
-    cw, ch = int(600 * s), int(78 * s)
-    d.rounded_rectangle([x0, y0, x0 + cw, y0 + ch], radius=int(14 * s),
-                        fill=(8, 14, 22, 196), outline=(*accent, 225), width=max(1, int(2 * s)))
-    d.rounded_rectangle([x0 + int(12 * s), y0 + int(14 * s), x0 + int(16 * s), y0 + ch - int(14 * s)],
-                        radius=max(1, int(2 * s)), fill=(*accent, 255))
-    d.text((x0 + int(28 * s), y0 + int(10 * s)), "动态手势操控 · LIVE_STREAM",
-           font=rs.font(rs.FONT_BOLD, 24 * s), fill=(255, 255, 255, 255))
-    sub = f"frame {frame_idx:04d}  ·  {fps_val:.1f} FPS  ·  回调延迟 {latency_ms:.1f} ms"
-    d.text((x0 + int(29 * s), y0 + int(47 * s)), sub,
-           font=rs.font(rs.FONT_REG, 14 * s), fill=(176, 200, 220, 255))
-
-    # ---- 右上：LIVE 指示 ----
-    pulse = 0.55 + 0.45 * abs(np.sin(frame_idx * 0.18))
-    lw, lh = int(96 * s), int(34 * s)
-    lx, ly = w - int(18 * s) - lw, int(18 * s)
-    d.rounded_rectangle([lx, ly, lx + lw, ly + lh], radius=int(17 * s),
-                        fill=(64, 14, 24, 205), outline=(255, 86, 108, 230), width=max(1, int(2 * s)))
-    r = max(3, int(5 * s))
-    cx, cy = lx + int(22 * s), ly + lh // 2
-    d.ellipse([cx - r - int(3 * s), cy - r - int(3 * s), cx + r + int(3 * s), cy + r + int(3 * s)],
-              fill=(255, 80, 100, int(80 * pulse)))
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(255, 86, 108, int(255 * (0.55 + 0.45 * pulse))))
-    d.text((cx + int(16 * s), ly + int(6 * s)), "LIVE",
-           font=rs.font(rs.FONT_BOLD, 17 * s), fill=(255, 225, 230, 255))
-
-    # ---- 右侧：动态手势面板 ----
-    panel_w = int(316 * s)
-    px0 = w - int(18 * s) - panel_w
-    py0 = int(96 * s)
-    # 竖向预算：960x540 窗口（s=1）里面板从 py0=96 到画面底 540 只剩 444px：
-    # 动态 3 行（双行）+ 滚动图例 2×2 + 静态 11 行（含四指语音 / 倒赞音量 / 食指指向 / 摇滚回车），
-    # 压缩标题/行高后：34+3*39+19+2*15+20+11*18+22 = 440 → 底 536 < 540，不裁切
-    header_h = int(34 * s)
-    row_h = int(39 * s)
-    legend_title_h = int(19 * s)
-    legend_row_h = int(15 * s)
-    static_title_h = int(20 * s)
-    static_row_h = int(18 * s)
-    panel_h = (header_h + 3 * row_h + legend_title_h + 2 * legend_row_h
-               + static_title_h + 11 * static_row_h + int(22 * s))
-    d.rounded_rectangle([px0, py0, px0 + panel_w, py0 + panel_h], radius=int(14 * s),
-                        fill=(8, 14, 22, 204), outline=(*CYAN, 190), width=max(1, int(2 * s)))
-    d.text((px0 + int(16 * s), py0 + int(8 * s)), "动态手势 · DYNAMIC",
-           font=rs.font(rs.FONT_BOLD, 18 * s), fill=(255, 255, 255, 255))
-
+    # ---- 当前动作：短标题 + 可选副提示 / 长按进度 ----
     volume_mode = bool(getattr(controller, "volume_mode", False))
     brightness_mode = bool(getattr(controller, "brightness_mode", False))
     zoom_mode = bool(getattr(controller, "zoom_mode", False))
-    mode_active = volume_mode or brightness_mode or zoom_mode
-    if volume_mode:
-        status = "音量模式"
-        status_color = CYAN
-    elif brightness_mode:
-        status = "亮度模式"
-        status_color = AMBER
-    elif zoom_mode:
-        status = "缩放模式"
-        status_color = MINT
-    else:
-        status = "鼠标已接管" if control_enabled else "模拟模式"
-        status_color = ORANGE if control_enabled else (150, 172, 194)
-    sf = rs.font(rs.FONT_BOLD, 13 * s)
-    stb = d.textbbox((0, 0), status, font=sf)
-    stw = stb[2] - stb[0]
-    sw = stw + int(22 * s)
-    sx1 = px0 + panel_w - int(10 * s)
-    sx0 = sx1 - sw
-    d.rounded_rectangle([sx0, py0 + int(7 * s), sx1, py0 + int(32 * s)], radius=int(13 * s),
-                        fill=(20, 30, 44, 245), outline=(*status_color, 255), width=max(1, int(1.6 * s)))
-    d.text((sx0 + int(11 * s), py0 + int(10 * s)), status, font=sf,
-           fill=(255, 235, 220, 255) if (control_enabled and not mode_active) else (228, 238, 248, 255))
-
-    rows = [
-        ("pinch", "拇指 + 食指捏合",
-         (("捏住加音量 · 拉开减音量 · 指针暂停" if getattr(controller, "VOLUME_INVERT", False)
-           else "捏住减音量 · 拉开加音量 · 指针暂停") if volume_mode else
-          ("捏住加亮度 · 拉开减亮度 · 指针暂停" if getattr(controller, "VOLUME_INVERT", False)
-           else "捏住减亮度 · 拉开加亮度 · 指针暂停") if brightness_mode else
-          ("捏住放大 · 拉开缩小 · 指针暂停" if getattr(controller, "VOLUME_INVERT", False)
-           else "捏住缩小 · 拉开放大 · 指针暂停") if zoom_mode else
-          "捏住移动鼠标 · 松开停止"),
-         CYAN if volume_mode else (AMBER if brightness_mode else (MINT if zoom_mode else MINT))),
-        ("two_finger", "食指 + 中指并拢", "朝上/下/左/右移动并保持", AMBER),
-        ("five_pinch", "五指捏合（五指聚拢）", "捏住 = 左键按住 · 移动拖动", VIOLET),
-    ]
-    for i, (key, name_cn, desc, color) in enumerate(rows):
-        ry = py0 + header_h + i * row_h
-        active = (pose == key)
-        if active:
-            # 叠加层内透明填充会直接覆盖面板像素，这里预先和面板底色混合成不透明高亮色
-            hl = tuple(int(round(8 + (color[j] - 8) * 0.24)) if j < 3 else 255 for j in range(4))
-            d.rounded_rectangle([px0 + int(8 * s), ry + int(1 * s),
-                                 px0 + panel_w - int(8 * s), ry + row_h - int(4 * s)],
-                                radius=int(9 * s), fill=hl,
-                                outline=(*color, 255), width=max(1, int(1.6 * s)))
-        dot_col = color if active else tuple(int(v * 0.68) for v in color)
-        cy = ry + int(15 * s)
-        dx0 = px0 + int(18 * s)
-        rr = max(3, int(4.5 * s))
-        d.ellipse([dx0 - rr, cy - rr, dx0 + rr, cy + rr], fill=(*dot_col, 255))
-        d.text((px0 + int(31 * s), ry + int(2 * s)), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 13.5 * s),
-               fill=(255, 255, 255, 255) if active else (212, 226, 240, 245))
-        d.text((px0 + int(31 * s), ry + int(20 * s)), desc,
-               font=rs.font(rs.FONT_REG, 11.5 * s),
-               fill=(*color, 250) if active else (150, 172, 194, 235))
-
-    ly0 = py0 + header_h + 3 * row_h + int(4 * s)
-    d.text((px0 + int(16 * s), ly0), "保持方向 → 连续滚动",
-           font=rs.font(rs.FONT_BOLD, 11.5 * s), fill=(150, 172, 194, 240))
-    recent_dir = controller.last_swipe_direction if (controller.clock - controller.last_swipe_time) <= 0.7 else None
-    legend = [
-        ("up", "↑ 上滑", "向上滚动"),
-        ("down", "↓ 下滑", "向下滚动"),
-        ("left", "← 左滑", "向左滚动"),
-        ("right", "→ 右滑", "向右滚动"),
-    ]
-    # 2×2 网格：静态列表扩到 6 行后腾出竖向空间
-    cell_w = int(138 * s)
-    for i, (key, name_cn, desc) in enumerate(legend):
-        col, rowi = i % 2, i // 2
-        cx0 = px0 + int(14 * s) + col * (cell_w + int(8 * s))
-        ry = ly0 + legend_title_h + rowi * legend_row_h
-        color = SWIPE_COLORS[key]
-        active = (recent_dir == key)
-        if active:
-            hl = tuple(int(round(8 + (color[j] - 8) * 0.26)) for j in range(3)) + (255,)
-            d.rounded_rectangle([cx0 - int(4 * s), ry - int(1 * s),
-                                 cx0 + cell_w - int(2 * s), ry + legend_row_h - int(2 * s)],
-                                radius=int(6 * s), fill=hl,
-                                outline=(*color, 235), width=max(1, int(1.2 * s)))
-        d.text((cx0, ry), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 10.5 * s),
-               fill=(255, 255, 255, 255) if active else (*color, 230))
-        df = rs.font(rs.FONT_REG, 10.5 * s)
-        dtw = d.textbbox((0, 0), desc, font=df)
-        d.text((cx0 + cell_w - int(4 * s) - (dtw[2] - dtw[0]), ry), desc, font=df,
-               fill=(255, 255, 255, 255) if active else (150, 172, 194, 235))
-
-    sy0 = py0 + header_h + 3 * row_h + legend_title_h + 2 * legend_row_h + int(4 * s)
-    d.text((px0 + int(16 * s), sy0), "静态手势 · 动态空闲时生效",
-           font=rs.font(rs.FONT_BOLD, 11.5 * s), fill=(150, 172, 194, 240))
-    open_hold_s = controller.hold_duration_s("Open_Palm")
-    fist_hold_s = controller.hold_duration_s("Closed_Fist")
-    vol_hold_s = controller.hold_duration_s("Thumb_Down")
-    brt_hold_s = controller.hold_duration_s("Middle_Up")
-    zoom_hold_s = controller.hold_duration_s("Six_Up")
-    static_rows = [
-        ("Thumb_Up", "点赞 Thumb_Up", "左键双击", MINT),
-        ("Victory", "剪刀手 Victory", "左键单击", VIOLET),
-        ("ILoveYou", "我爱你 ILoveYou", "右键单击", ROSE),
-        ("Rock", "摇滚 Rock", "Enter 回车", ORANGE),
-        ("Open_Palm", "张开手掌 Open_Palm", f"按住 {open_hold_s:g} 秒 · 展示后台任务", SKY),
-        ("Closed_Fist", "握拳 Closed_Fist", f"按住 {fist_hold_s:g} 秒 · 显示桌面", LIME),
-        ("Thumb_Down", "倒赞 Thumb_Down", f"长按{vol_hold_s:g}秒 进/退音量", CYAN),
-        ("Pointing_Up", "食指指向 Pointing", "指向映射 ↑ ↓ ← →", CYAN),
-        ("Middle_Up", "竖中指 Middle_Up", f"长按{brt_hold_s:g}秒 进/退亮度", AMBER),
-        ("Six_Up", "六手势 Six_Up", f"长按{zoom_hold_s:g}秒 进/退缩放", MINT),
-        ("Four_Fingers", "四指语音 Four", "按住 Win+H 语音输入", SKY),
-    ]
-    st_g = controller.static_gesture
-    hold_g = controller._hold_gesture
-    hold_prog = controller.hold_progress()
-    for i, (key, name_cn, desc, color) in enumerate(static_rows):
-        ry = sy0 + static_title_h + i * static_row_h
-        if key in ("Victory", "ILoveYou", "Thumb_Up", "Rock"):
-            active = (st_g == key and controller.last_clicked_gesture == key
-                      and (controller.clock - controller.last_click_time) <= 0.7)
-        elif key == "Thumb_Down":
-            active = (hold_g == key) or volume_mode
-        elif key == "Pointing_Up":
-            active = (st_g == key)
-        elif key == "Middle_Up":
-            active = (hold_g == key) or brightness_mode
-        elif key == "Six_Up":
-            active = (hold_g == key) or zoom_mode
-        elif key == "Four_Fingers":
-            active = (bool(getattr(controller, "voice_input_active", False))
-                      or getattr(controller, "_voice_hold_since", None) is not None)
-        elif key in controller.STATIC_HOLD:
-            active = (hold_g == key)
-        else:
-            active = (st_g == key)
-        if active:
-            hl = tuple(int(round(8 + (color[j] - 8) * 0.24)) if j < 3 else 255 for j in range(4))
-            d.rounded_rectangle([px0 + int(8 * s), ry + int(1 * s),
-                                 px0 + panel_w - int(8 * s), ry + static_row_h - int(3 * s)],
-                                radius=int(7 * s), fill=hl,
-                                outline=(*color, 255), width=max(1, int(1.6 * s)))
-        dot_col = color if active else tuple(int(v * 0.68) for v in color)
-        cy = ry + int(9 * s)
-        dx0 = px0 + int(18 * s)
-        rr = max(3, int(4 * s))
-        d.ellipse([dx0 - rr, cy - rr, dx0 + rr, cy + rr], fill=(*dot_col, 255))
-        d.text((px0 + int(31 * s), ry + int(1 * s)), name_cn,
-               font=rs.font(rs.FONT_BOLD if active else rs.FONT_REG, 11.5 * s),
-               fill=(255, 255, 255, 255) if active else (212, 226, 240, 245))
-        df = rs.font(rs.FONT_REG, 10 * s)
-        dtw = d.textbbox((0, 0), desc, font=df)
-        d.text((px0 + panel_w - int(12 * s) - (dtw[2] - dtw[0]), ry + int(2 * s)), desc, font=df,
-               fill=(*color, 250) if active else (150, 172, 194, 235))
-        if key in controller.STATIC_HOLD and hold_g == key:
-            # 长按计时进度条：沿该行底部从左往右填充，满格即触发
-            bx0 = px0 + int(10 * s)
-            bx1 = px0 + panel_w - int(10 * s)
-            prog = 1.0 if controller._hold_fired else hold_prog
-            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s), bx1, ry + static_row_h - int(1 * s)],
-                                radius=max(1, int(1.5 * s)), fill=(40, 52, 68, 255))
-            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s),
-                                 bx0 + max(int(3 * s), int((bx1 - bx0) * prog)),
-                                 ry + static_row_h - int(1 * s)],
-                                radius=max(1, int(1.5 * s)), fill=(*color, 255))
-        elif key == "Four_Fingers" and (getattr(controller, "voice_input_active", False)
-                                        or getattr(controller, "_voice_hold_since", None) is not None):
-            bx0 = px0 + int(10 * s)
-            bx1 = px0 + panel_w - int(10 * s)
-            if getattr(controller, "voice_input_active", False):
-                prog = 1.0
-            else:
-                hold_s = max(controller.FOUR_FINGERS_HOLD_S, 1e-6)
-                prog = max(0.0, min(1.0, (controller.clock - controller._voice_hold_since) / hold_s))
-            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s), bx1, ry + static_row_h - int(1 * s)],
-                                radius=max(1, int(1.5 * s)), fill=(40, 52, 68, 255))
-            d.rounded_rectangle([bx0, ry + static_row_h - int(4 * s),
-                                 bx0 + max(int(3 * s), int((bx1 - bx0) * prog)),
-                                 ry + static_row_h - int(1 * s)],
-                                radius=max(1, int(1.5 * s)), fill=(*color, 255))
-
-    hy = sy0 + static_title_h + 11 * static_row_h + int(2 * s)
-    d.text((px0 + int(16 * s), hy), "滚轮 / 缩放发给指针所在窗口 · 别停在预览窗",
-           font=rs.font(rs.FONT_REG, 11.5 * s), fill=(255, 190, 120, 245))
-
-    # ---- 左下：当前手势状态 ----
-    gw, gh = int(400 * s), int(132 * s)
-    gx, gy = int(18 * s), h - int(22 * s) - gh - int(14 * s)
+    st_now = controller.static_gesture
+    hold_key = controller._hold_gesture
     card_accent = accent
     click_recent = (controller.clock - controller.last_click_time) <= 0.7
     volume_recent = (controller.clock - controller.last_volume_time) <= 0.7
     brightness_recent = (controller.clock - controller.last_brightness_time) <= 0.7
     zoom_recent = (controller.clock - getattr(controller, "last_zoom_time", -99.0)) <= 0.7
-    sub_size = 16 * s
-    if volume_mode:
+    sub = ""
+    show_bar = False
+    prog = 0.0
+
+    if not control_enabled and not (volume_mode or brightness_mode or zoom_mode):
+        big = "已暂停"
+        card_accent = (150, 160, 172)
+    elif volume_mode:
         card_accent = CYAN
-        vol_inv = bool(getattr(controller, "VOLUME_INVERT", False))
-        if volume_recent and controller.last_volume_direction:
-            if controller.last_volume_direction == "up":
-                big, sub = "音量 +", ("捏住 · 音量持续增大" if vol_inv else "拉开 · 音量持续增大")
-            else:
-                big, sub = "音量 -", ("拉开 · 音量持续减小" if vol_inv else "捏住 · 音量持续减小")
-        elif controller._volume_armed:
-            big, sub = "音量模式", ("捏住加音量 / 拉开减音量" if vol_inv else "捏住减音量 / 拉开加音量")
+        if volume_recent and controller.last_volume_direction == "up":
+            big = "音量 +"
+        elif volume_recent and controller.last_volume_direction == "down":
+            big = "音量 -"
         else:
-            big, sub = "音量模式", "先捏住食指+拇指 · 倒赞退出"
+            big = "音量模式"
+            sub = "" if controller._volume_armed else "先捏合"
     elif brightness_mode:
         card_accent = AMBER
-        brt_inv = bool(getattr(controller, "VOLUME_INVERT", False))
-        if brightness_recent and controller.last_brightness_direction:
-            if controller.last_brightness_direction == "up":
-                big, sub = "亮度 +", ("捏住 · 亮度持续增大" if brt_inv else "拉开 · 亮度持续增大")
-            else:
-                big, sub = "亮度 -", ("拉开 · 亮度持续减小" if brt_inv else "捏住 · 亮度持续减小")
-        elif controller._volume_armed:
-            big, sub = "亮度模式", ("捏住加亮度 / 拉开减亮度" if brt_inv else "捏住减亮度 / 拉开加亮度")
+        if brightness_recent and controller.last_brightness_direction == "up":
+            big = "亮度 +"
+        elif brightness_recent and controller.last_brightness_direction == "down":
+            big = "亮度 -"
         else:
-            big, sub = "亮度模式", "先捏住食指+拇指 · 竖中指退出"
+            big = "亮度模式"
+            sub = "" if controller._volume_armed else "先捏合"
     elif zoom_mode:
         card_accent = MINT
-        zoom_inv = bool(getattr(controller, "VOLUME_INVERT", False))
         last_zd = getattr(controller, "last_zoom_direction", None)
-        if zoom_recent and last_zd:
-            if last_zd == "in":
-                big, sub = "放大", ("捏住 · 持续放大" if zoom_inv else "拉开 · 持续放大")
-                card_accent = MINT
-            else:
-                big, sub = "缩小", ("拉开 · 持续缩小" if zoom_inv else "捏住 · 持续缩小")
-                card_accent = ORANGE
-        elif controller._volume_armed:
-            big, sub = "缩放模式", ("捏住放大 / 拉开缩小" if zoom_inv else "捏住缩小 / 拉开放大")
+        if zoom_recent and last_zd == "in":
+            big = "放大"
+        elif zoom_recent and last_zd == "out":
+            big, card_accent = "缩小", ORANGE
         else:
-            big, sub = "缩放模式", "先捏住食指+拇指 · 六手势退出"
+            big = "缩放模式"
+            sub = "" if controller._volume_armed else "先捏合"
     elif getattr(controller, "voice_input_active", False):
         card_accent = SKY
-        big, sub = "语音输入中", "四指手势 · Win+H 持续输入 · 松开停止"
-    elif (getattr(controller, "_voice_hold_since", None) is not None
-          and st_g == "Four_Fingers"):
+        big = "语音输入中"
+        show_bar, prog = True, 1.0
+    elif getattr(controller, "_voice_hold_since", None) is not None and st_now == "Four_Fingers":
         card_accent = SKY
         hold_s = max(controller.FOUR_FINGERS_HOLD_S, 1e-6)
         held = max(0.0, min(hold_s, controller.clock - controller._voice_hold_since))
-        big, sub = "继续按住", f"Four_Fingers · 开启语音输入（{held:.2f}/{hold_s:g}s）"
+        big, sub = "开启语音", f"{held:.1f}s"
+        show_bar, prog = True, held / hold_s
     elif pose == "pinch":
-        big, sub = "捏合移动", "Pinch Move · 松开即停"
+        big = "捏合移动"
     elif pose == "two_finger":
-        big, sub = "双指滚动", "Two-Finger Scroll · 移动并保持"
-        if controller.last_swipe_direction and (controller.clock - controller.last_swipe_time) <= 0.7:
-            dkey = controller.last_swipe_direction
-            sub = f"{SWIPE_ARROWS[dkey]} {dkey.upper()} · 连续滚动中"
+        recent_dir = controller.last_swipe_direction if (controller.clock - controller.last_swipe_time) <= 0.7 else None
+        big = f"滚动 {SWIPE_ARROWS[recent_dir]}" if recent_dir else "双指滚动"
+        card_accent = AMBER
     elif pose == "five_pinch":
-        big, sub = ("五指捏合拖动", "左键按住中 · 移动拖动选取 · 松开结束") if controller._drag_active \
-            else ("五指捏合", "Five-Finger Pinch · 左键按住中")
+        big = "拖动中" if controller._drag_active else "五指抓取"
         card_accent = VIOLET
-    elif st_g == "Pointing_Up":
+    elif st_now == "Pointing_Up":
         card_accent = CYAN
         arrow_d = getattr(controller, "arrow_direction", None)
-        if arrow_d:
-            big, sub = f"方向键 {SWIPE_ARROWS.get(arrow_d, '')}", f"Pointing · 指向 {arrow_d.upper()} 连续发送"
-        else:
-            big, sub = "食指指向", "Pointing · 指向哪个方向就映射哪个键"
-    elif st_g == "Rock":
-        card_accent = ORANGE
-        if click_recent and controller.last_clicked_gesture == "Rock":
-            big, sub = "Enter 回车", "Rock · 摇滚手势（食指 + 小指）"
-        else:
-            big, sub = "摇滚手势", "Rock · 保持片刻发送 Enter"
-    elif controller._hold_gesture:
-        # 静态手势长按设定时长计时中 / 已触发（Open_Palm=Win+Tab 展示后台任务；Closed_Fist=Win+D 显示桌面）
-        hs = controller.STATIC_HOLD[controller._hold_gesture]
+        big = f"方向键 {SWIPE_ARROWS.get(arrow_d, '')}" if arrow_d else "食指指向"
+    elif hold_key in controller.STATIC_HOLD:
+        hs = controller.STATIC_HOLD[hold_key]
         card_accent = hs["color"]
-        if controller._hold_fired:
-            big, sub = hs["cn"], f"{controller._hold_gesture} · 已触发 {hs['hotkey']} · 松开后可再来"
-        else:
-            hold_s = controller.hold_duration_s(controller._hold_gesture)
-            held = max(0.0, min(hold_s, controller.clock - controller._hold_start))
-            big, sub = "继续按住", f"{controller._hold_gesture} · {hs['cn']}（{held:.1f}/{hold_s:g}s）"
-    elif st_g == "Thumb_Up" and click_recent and controller.last_clicked_gesture == "Thumb_Up":
-        big, sub = "左键双击", "Thumb_Up · 点赞"
-        card_accent = MINT
-    elif st_g == "Victory" and click_recent and controller.last_clicked_gesture == "Victory":
-        big, sub = "左键单击", "Victory · 剪刀手"
-        card_accent = VIOLET
-    elif st_g == "ILoveYou" and click_recent and controller.last_clicked_gesture == "ILoveYou":
-        big, sub = "右键单击", "ILoveYou · 我爱你手势"
-        card_accent = ROSE
+        hold_s = max(controller.hold_duration_s(hold_key), 1e-6)
+        held = max(0.0, min(hold_s, controller.clock - controller._hold_start))
+        short_cn = {"Open_Palm": "展示后台", "Closed_Fist": "显示桌面"}.get(hold_key, hs["cn"])
+        big = short_cn
+        sub = f"{held:.1f}s" if not controller._hold_fired else ""
+        show_bar = not controller._hold_fired
+        prog = held / hold_s
+    elif click_recent and controller.last_clicked_gesture in ("Thumb_Up", "Victory", "ILoveYou", "Rock"):
+        big, card_accent = {
+            "Thumb_Up": ("左键双击", MINT), "Victory": ("左键单击", VIOLET),
+            "ILoveYou": ("右键单击", ROSE), "Rock": ("Enter", ORANGE),
+        }[controller.last_clicked_gesture]
+    elif st_now == "Rock":
+        big, sub, card_accent = "摇滚手势", "Enter", ORANGE
     else:
-        big, sub = "等待手势", "None · 手势列表见右侧面板"
-    d.rounded_rectangle([gx, gy, gx + gw, gy + gh], radius=int(16 * s),
-                        fill=(8, 14, 22, 208), outline=(*card_accent, 235), width=max(2, int(3 * s)))
-    d.text((gx + int(20 * s), gy + int(10 * s)), "当前手势 · ACTIVE GESTURE",
-           font=rs.font(rs.FONT_REG, 12.5 * s), fill=(166, 190, 212, 255))
-    d.text((gx + int(20 * s), gy + int(30 * s)), big,
-           font=rs.font(rs.FONT_BOLD, 40 * s), fill=(255, 255, 255, 255))
-    d.text((gx + int(21 * s), gy + int(84 * s)), sub,
-           font=rs.font(rs.FONT_BOLD, sub_size), fill=(*card_accent, 255))
-    d.rounded_rectangle([gx + int(20 * s), gy + gh - int(18 * s), gx + gw - int(20 * s), gy + gh - int(12 * s)],
-                        radius=int(3 * s), fill=(*card_accent, 255))
+        big = "等待手势"
 
-    # ---- 右下：动作提示 ----
+    # ---- 左上：单颗胶囊状态条 ----
+    x0, y0 = int(18 * s), int(16 * s)
+    ph = int(50 * s)
+    bf = rs.font(rs.FONT_BOLD, 22 * s)
+    bb = d.textbbox((0, 0), big, font=bf)
+    bw, bbo = bb[2] - bb[0], bb[1]
+    sf = rs.font(rs.FONT_REG, 13 * s)
+    sw = 0
+    sbb = None
+    if sub:
+        sbb = d.textbbox((0, 0), sub, font=sf)
+        sw = sbb[2] - sbb[0]
+    pw = int(36 * s) + bw + ((int(12 * s) + sw) if sub else 0) + int(20 * s)
+    gx1 = w - int(18 * s)
+    gx0 = gx1 - int(34 * s)
+    pw = max(int(112 * s), min(pw, gx0 - x0 - int(14 * s)))
+    d.rounded_rectangle([x0, y0, x0 + pw, y0 + ph], radius=int(ph // 2),
+                        fill=(10, 13, 18, 205), outline=(255, 255, 255, 48), width=max(1, int(1.2 * s)))
+    dot_x, dot_y = x0 + int(20 * s), y0 + ph // 2
+    dr = max(3, int(5 * s))
+    d.ellipse([dot_x - dr, dot_y - dr, dot_x + dr, dot_y + dr], fill=(*card_accent, 255))
+    tx = x0 + int(35 * s)
+    ty = y0 + (ph - (bb[3] - bb[1])) // 2 - bbo
+    d.text((tx, ty), big, font=bf, fill=(255, 255, 255, 255))
+    if sub and tx + bw + int(12 * s) + sw < x0 + pw - int(6 * s):
+        st_h = sbb[3] - sbb[1]
+        d.text((tx + bw + int(12 * s), y0 + (ph - st_h) // 2 - sbb[1]), sub, font=sf,
+               fill=(190, 204, 218, 255))
+    if show_bar:
+        bx0, bx1 = x0 + int(18 * s), x0 + pw - int(18 * s)
+        by0, by1 = y0 + ph - int(7 * s), y0 + ph - int(4 * s)
+        d.rounded_rectangle([bx0, by0, bx1, by1], radius=max(1, int(1.5 * s)), fill=(40, 50, 62, 230))
+        fill_x = bx0 + max(int(3 * s), int((bx1 - bx0) * _clamp01(prog)))
+        d.rounded_rectangle([bx0, by0, fill_x, by1], radius=max(1, int(1.5 * s)), fill=(235, 235, 235, 255))
+
+    # ---- 右上：手势说明按钮（点击或按 H 切换） ----
+    gy0, gy1 = int(16 * s), int(16 * s) + int(34 * s)
+    g_fill = (24, 24, 26, 225) if show_guide else (10, 13, 18, 180)
+    g_line = (235, 235, 235, 215) if show_guide else (170, 170, 170, 110)
+    d.rounded_rectangle([gx0, gy0, gx1, gy1], radius=int(17 * s), fill=g_fill, outline=g_line,
+                        width=max(1, int(1.2 * s)))
+    qf = rs.font(rs.FONT_BOLD, 17 * s)
+    qb = d.textbbox((0, 0), "?", font=qf)
+    d.text(((gx0 + gx1 - (qb[2] - qb[0])) // 2 - qb[0], (gy0 + gy1 - (qb[3] - qb[1])) // 2 - qb[1]),
+           "?", font=qf, fill=(230, 238, 246, 255))
+
+    if debug_metrics:
+        mf = rs.font(rs.FONT_REG, 12 * s)
+        mtxt = f"{fps_val:.0f} FPS · {latency_ms:.0f} ms"
+        mb = d.textbbox((0, 0), mtxt, font=mf)
+        mw = mb[2] - mb[0]
+        mx1 = gx0 - int(10 * s)
+        mx0 = mx1 - mw - int(16 * s)
+        d.rounded_rectangle([mx0, int(18 * s), mx1, int(48 * s)], radius=int(15 * s), fill=(10, 13, 18, 165))
+        d.text((mx0 + int(8 * s), int(18 * s) + (int(30 * s) - (mb[3] - mb[1])) // 2 - mb[1]),
+               mtxt, font=mf, fill=(180, 196, 212, 240))
+
+    # ---- 手势说明浮层（默认隐藏） ----
+    if show_guide:
+        open_hold_s = controller.hold_duration_s("Open_Palm")
+        fist_hold_s = controller.hold_duration_s("Closed_Fist")
+        items = [
+            ("捏合", "移动鼠标", "pinch"),
+            ("双指并拢", "方向滚动", "two_finger"),
+            ("五指捏合", "拖动 / 框选", "five_pinch"),
+            ("点赞", "左键双击", "Thumb_Up"),
+            ("剪刀手", "左键单击", "Victory"),
+            ("我爱你", "右键单击", "ILoveYou"),
+            ("摇滚", "Enter 回车", "Rock"),
+            ("张开手掌", f"长按 {open_hold_s:g}s 任务视图", "Open_Palm"),
+            ("握拳", f"长按 {fist_hold_s:g}s 显示桌面", "Closed_Fist"),
+            ("倒赞长按", "音量模式", "Thumb_Down"),
+            ("竖中指长按", "亮度模式", "Middle_Up"),
+            ("六手势长按", "缩放模式", "Six_Up"),
+            ("食指指向", "方向键", "Pointing_Up"),
+            ("四指按住", "语音输入", "Four_Fingers"),
+        ]
+        pw2 = int(320 * s)
+        px1 = w - int(18 * s)
+        px0 = max(int(12 * s), px1 - pw2)
+        py0 = int(64 * s)
+        row_h2 = int(27 * s)
+        ph2 = min(int(46 * s) + len(items) * row_h2 + int(12 * s), h - py0 - int(14 * s))
+        d.rounded_rectangle([px0, py0, px1, py0 + ph2], radius=int(16 * s),
+                            fill=(8, 12, 18, 224), outline=(120, 150, 176, 140), width=max(1, int(1.2 * s)))
+        d.text((px0 + int(18 * s), py0 + int(12 * s)), "手势说明",
+               font=rs.font(rs.FONT_BOLD, 17 * s), fill=(255, 255, 255, 255))
+        d.text((px1 - int(62 * s), py0 + int(14 * s)), "H 关闭",
+               font=rs.font(rs.FONT_REG, 12 * s), fill=(160, 180, 198, 255))
+        active_keys = {controller.stable_pose, st_now, hold_key}
+        iy = py0 + int(44 * s)
+        for idx, (gname, act, gkey) in enumerate(items):
+            yy = iy + idx * row_h2
+            if yy + row_h2 > py0 + ph2 - int(22 * s):
+                break
+            is_on = gkey in active_keys
+            if is_on:
+                d.rounded_rectangle([px0 + int(10 * s), yy + int(1 * s), px1 - int(10 * s), yy + row_h2 - int(2 * s)],
+                                    radius=int(7 * s), fill=(30, 48, 64, 230))
+            nf = rs.font(rs.FONT_BOLD if is_on else rs.FONT_REG, 12.5 * s)
+            af = rs.font(rs.FONT_REG, 12 * s)
+            d.text((px0 + int(18 * s), yy + int(4 * s)), gname, font=nf,
+                   fill=(255, 255, 255, 255) if is_on else (222, 230, 238, 255))
+            ab = d.textbbox((0, 0), act, font=af)
+            d.text((px1 - int(18 * s) - (ab[2] - ab[0]), yy + int(4 * s)), act, font=af,
+                   fill=(*CYAN, 255) if is_on else (168, 186, 204, 255))
+
+    # ---- 右下：短暂操作反馈（与状态胶囊重复时不画） ----
     age = controller.clock - controller.toast_time
-    if controller.toast_msg and 0.0 <= age <= 0.9:
-        alpha = int(255 * min(1.0, max(0.0, (0.9 - age) / 0.30)))
-        tf = rs.font(rs.FONT_BOLD, 18 * s)
+    if controller.toast_msg and 0.0 <= age <= 0.9 and controller.toast_msg != big:
+        alpha = int(255 * min(1.0, max(0.0, (0.9 - age) / 0.25)))
+        tf = rs.font(rs.FONT_BOLD, 16 * s)
         tb = d.textbbox((0, 0), controller.toast_msg, font=tf)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
         tx1 = w - int(18 * s)
-        tx0 = tx1 - tw - int(30 * s)
-        ty0 = h - int(36 * s) - th - int(20 * s)
-        d.rounded_rectangle([tx0, ty0, tx1, ty0 + th + int(20 * s)], radius=int(14 * s),
-                            fill=(8, 14, 22, int(alpha * 0.88)),
-                            outline=(*controller.toast_color, alpha), width=max(1, int(2 * s)))
-        d.text((tx0 + int(15 * s), ty0 + int(8 * s)), controller.toast_msg, font=tf,
+        tx0 = tx1 - tw - int(28 * s)
+        ty0 = h - int(20 * s) - th - int(16 * s)
+        d.rounded_rectangle([tx0, ty0, tx1, ty0 + th + int(16 * s)], radius=int((th + int(16 * s)) // 2),
+                            fill=(10, 13, 18, int(alpha * 0.88)),
+                            outline=(*controller.toast_color, alpha), width=max(1, int(1.5 * s)))
+        d.text((tx0 + int(14 * s), ty0 + 8 * s - tb[1]), controller.toast_msg, font=tf,
                fill=(255, 255, 255, alpha))
 
     pil = Image.alpha_composite(pil, ov).convert("RGB")
@@ -3913,6 +3777,22 @@ def _position_windows(preview_visible: bool, panel_visible: bool,
                       preview_w: int, screen_w: int, screen_h: int):
     """按当前可见窗口排版并置顶（预览在左，控制面板在右/居中）。"""
     px, py = 36, 70
+    actual_pw = int(preview_w or 960)
+    panel_w, panel_h = PANEL_W, PANEL_H
+    try:
+        if preview_visible:
+            _, _, rw, _ = cv2.getWindowImageRect(PREVIEW_TITLE)
+            if rw > 0:
+                actual_pw = int(rw)
+    except Exception:
+        pass
+    try:
+        if panel_visible:
+            _, _, rw, rh = cv2.getWindowImageRect(PANEL_TITLE)
+            if rw > 0 and rh > 0:
+                panel_w, panel_h = int(rw), int(rh)
+    except Exception:
+        pass
     if preview_visible:
         try:
             cv2.moveWindow(PREVIEW_TITLE, px, py)
@@ -3920,13 +3800,13 @@ def _position_windows(preview_visible: bool, panel_visible: bool,
             pass
         _pin_preview_topmost()
     if panel_visible:
-        panel_y = max(16, min(py, screen_h - PANEL_H - 50))
+        panel_y = max(12, min(py, screen_h - panel_h - 56))
         if preview_visible:
-            panel_x = px + int(preview_w) + 28
-            if panel_x + PANEL_W > screen_w - 12:
-                panel_x = max(12, screen_w - PANEL_W - 16)
+            panel_x = px + actual_pw + 24
+            if panel_x + panel_w > screen_w - 12:
+                panel_x = max(12, screen_w - panel_w - 16)
         else:
-            panel_x = max(12, (screen_w - PANEL_W) // 2)
+            panel_x = max(12, (screen_w - panel_w) // 2)
         try:
             cv2.moveWindow(PANEL_TITLE, panel_x, panel_y)
         except Exception:
@@ -3935,30 +3815,10 @@ def _position_windows(preview_visible: bool, panel_visible: bool,
 
 
 def _make_paused_frame(base_bgr):
-    """取消接管后预览窗的静态占位画面（摄像头已释放，不再刷新）。"""
+    """取消接管后预览窗的静态底图（压暗；状态文字由 HUD 胶囊绘制）。"""
     if base_bgr is None:
-        img = np.zeros((540, 960, 3), dtype=np.uint8)
-        img[:, :] = (18, 16, 14)
-    else:
-        img = base_bgr.copy()
-        img = (img.astype(np.float32) * 0.28).astype(np.uint8)   # 压暗
-    h, w = img.shape[:2]
-    s = min(w / 960.0, h / 540.0)
-    pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA")
-    ov = Image.new("RGBA", pil.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-    bw, bh = int(560 * s), int(150 * s)
-    x0, y0 = (w - bw) // 2, (h - bh) // 2
-    d.rounded_rectangle([x0, y0, x0 + bw, y0 + bh], radius=int(18 * s),
-                        fill=(8, 14, 22, 224), outline=(*GRAY, 220), width=max(1, int(2 * s)))
-    d.text((x0 + int(34 * s), y0 + int(26 * s)), "已取消接管 · 摄像头已关闭",
-           font=rs.font(rs.FONT_BOLD, 28 * s), fill=(255, 255, 255, 255))
-    d.text((x0 + int(35 * s), y0 + int(78 * s)), "已释放摄像头与识别，不再采集画面、不再进行手势推理。",
-           font=rs.font(rs.FONT_REG, 15 * s), fill=(176, 200, 220, 255))
-    d.text((x0 + int(35 * s), y0 + int(104 * s)), "右键托盘图标 →「恢复接管」即可重新开启。",
-           font=rs.font(rs.FONT_REG, 15 * s), fill=(176, 200, 220, 255))
-    out = Image.alpha_composite(pil, ov).convert("RGB")
-    return cv2.cvtColor(np.array(out), cv2.COLOR_RGB2BGR)
+        return np.full((540, 960, 3), (18, 16, 14), dtype=np.uint8)
+    return (base_bgr.astype(np.float32) * 0.30).astype(np.uint8)
 
 
 def run(args):
@@ -4103,6 +3963,25 @@ def run(args):
     # 是否已经由 cv2.imshow 真正创建过窗口：用于先检测“点 X 关闭”再决定是否渲染，
     # 避免窗口已关闭时仍多渲染一帧（甚至被 imshow 重新建出来）。
     preview_window_live = False
+    ui_state = {"guide": False, "size": (int(out_size[0]) if out_size else 960,
+                                         int(out_size[1]) if out_size else 540)}
+
+    def _preview_mouse_cb(event, x, y, flags, param=None):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            fw, fh = ui_state.get("size", (960, 540))
+            bx0, by0, bx1, by1 = _hud_guide_btn_rect(fw, fh)
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                ui_state["guide"] = not ui_state["guide"]
+
+    def _show_preview_image(img):
+        """以可调整大小的 WINDOW_NORMAL 显示预览；窗口不存在时自动重建。"""
+        if not _window_exists(PREVIEW_TITLE):
+            cv2.namedWindow(PREVIEW_TITLE, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(PREVIEW_TITLE, int(out_size[0]) if out_size else 960,
+                             int(out_size[1]) if out_size else 540)
+            cv2.setMouseCallback(PREVIEW_TITLE, _preview_mouse_cb)
+        ui_state["size"] = (int(img.shape[1]), int(img.shape[0]))
+        cv2.imshow(PREVIEW_TITLE, img)
     panel_window_live = False
     # OpenCV 窗口默认使用 HighGUI 图标；每个新窗口首次显示后写入 QuickFinger 应用图标
     preview_icon_applied = False
@@ -4361,7 +4240,9 @@ def run(args):
             if is_camera and args.control and not control_live:
                 if show:
                     if preview_visible and paused_frame is not None:
-                        cv2.imshow(PREVIEW_TITLE, paused_frame)
+                        _show_preview_image(annotate_dynamic(
+                                paused_frame, None, controller, frame_idx, fps_ema,
+                                0.0, False, show_guide=ui_state["guide"]))
                         preview_window_live = True
                         if not preview_icon_applied:
                             preview_icon_applied = apply_window_icon(PREVIEW_TITLE, APP_ICON_PATH)
@@ -4394,6 +4275,8 @@ def run(args):
                         time.sleep(0.05)
                     if key in (ord("q"), 27):
                         break
+                    if key in (ord("h"), ord("H")) and preview_visible:
+                        ui_state["guide"] = not ui_state["guide"]
                     if key in (ord("c"), ord("C")) and panel is not None:
                         panel_visible = not panel_visible
                         if panel_visible:
@@ -4595,7 +4478,8 @@ def run(args):
             if preview_visible:
                 # 实时预览可见时才绘制预览帧；预览未打开时完全不调用 annotate_dynamic
                 frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
-                                             fps_ema, last_latency, control_live)
+                                             fps_ema, last_latency, control_live,
+                                             show_guide=bool(preview_visible and ui_state["guide"]))
                 preview_render_frames += 1
             elif raw_path:
                 # 仅当用户显式要求保存标注视频时才渲染输出帧（与预览窗口无关）
@@ -4612,7 +4496,7 @@ def run(args):
 
             if show:
                 if preview_visible and frame_out is not None:
-                    cv2.imshow(PREVIEW_TITLE, frame_out)
+                    _show_preview_image(frame_out)
                     preview_window_live = True
                     if not preview_icon_applied:
                         preview_icon_applied = apply_window_icon(PREVIEW_TITLE, APP_ICON_PATH)
@@ -4642,6 +4526,8 @@ def run(args):
                     key = cv2.waitKey(1) & 0xFF
                     if key in (ord("q"), 27):
                         break
+                    if key in (ord("h"), ord("H")) and preview_visible:
+                        ui_state["guide"] = not ui_state["guide"]
                     if key in (ord("c"), ord("C")) and panel is not None:
                         panel_visible = not panel_visible
                         if panel_visible:

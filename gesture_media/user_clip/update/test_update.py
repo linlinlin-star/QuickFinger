@@ -408,13 +408,11 @@ def main():
               float(arr.mean()) < 60.0
               and int((arr.max(axis=2) - arr.min(axis=2)).max()) <= 8,
               f"mean={arr.mean():.1f} spread={(arr.max(axis=2) - arr.min(axis=2)).max()}")
-        d = cp.ImageDraw.Draw(cp.Image.new("RGB", (10, 10)))
-        hf = cp.rs.font(cp.rs.FONT_REG, 15)
-        hint = "拖拽滑块实时生效 · 自动保存 · 按 C 显示或隐藏面板"
-        bb = d.textbbox((0, 0), hint, font=hf)
-        check("T4c", "底部提示与更新卡片不重叠、不越界",
-              panel._update_box[1] + 10 + (bb[3] - bb[1]) <= cp.PANEL_H,
-              f"bottom={panel._update_box[1] + 10 + (bb[3] - bb[1])} H={cp.PANEL_H}")
+        ub0, ub1 = panel._button_rects["open_release"][1], panel._button_rects["open_release"][3]
+        check("T4c", "更新卡片按钮与版本信息不越界",
+              panel._update_box[0] >= panel._adaptive_box[1]
+              and ub1 <= panel._update_box[1] <= cp.PANEL_H,
+              f"ub_bottom={ub1} update_bottom={panel._update_box[1]} H={cp.PANEL_H}")
         rect = panel._button_rects["update_primary"]
         panel.on_mouse(cv2.EVENT_LBUTTONDOWN, (rect[0] + rect[2]) // 2,
                        (rect[1] + rect[3]) // 2, 1, None)

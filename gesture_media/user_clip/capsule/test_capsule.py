@@ -74,8 +74,8 @@ def main():
         print("== T1 设置：默认关闭 / 大小范围 / 持久化 ==")
         s = cp.UserSettings(os.path.join(tmp, "s1.json"))
         check("T1a", "悬浮胶囊默认关闭", s.get("capsule_enabled") is False)
-        check("T1b", "默认大小 1.00、阈值与最小/最大常量一致",
-              abs(float(s.get("capsule_size")) - 1.00) < 1e-9
+        check("T1b", "默认大小与最小/最大常量一致",
+              abs(float(s.get("capsule_size")) - float(cp.DEFAULT_SETTINGS["capsule_size"])) < 1e-9
               and cp.CAPSULE_COMPACT_THRESHOLD == fc.COMPACT_THRESHOLD
               and cp.CAPSULE_MIN_SCALE == fc.MIN_SCALE == 0.35
               and cp.CAPSULE_MAX_SCALE == fc.MAX_SCALE == 1.40
@@ -200,8 +200,11 @@ def main():
               st(fake_ctrl(stable_pose="pinch", _hold_gesture="Open_Palm",
                            static_gesture="Victory", hold_progress=lambda: 0.5))
               == ("pinch", "移动指针", None))
-        check("T4i", "放大 / 缩小", st(fake_ctrl(_zoom_active=1)) == ("thumb_up", "放大", None)
-              and st(fake_ctrl(_zoom_active=-1)) == ("thumb_down", "缩小", None))
+        check("T4i", "放大 / 缩小",
+              st(fake_ctrl(zoom_mode=True, clock=10.0, last_zoom_time=10.0,
+                           last_zoom_direction="in", _volume_armed=True))[1].startswith("放大")
+              and st(fake_ctrl(zoom_mode=True, clock=10.0, last_zoom_time=10.0,
+                               last_zoom_direction="out", _volume_armed=True))[1].startswith("缩小"))
         check("T4j", "剪刀手 / 我爱你点击",
               st(fake_ctrl(static_gesture="Victory")) == ("victory", "左键单击", None)
               and st(fake_ctrl(static_gesture="ILoveYou")) == ("iloveyou", "右键单击", None))
