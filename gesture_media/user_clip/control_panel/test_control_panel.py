@@ -324,6 +324,7 @@ def main():
                and abs(ctrl2.CLICK_COOLDOWN_S - settings.get("click_cooldown_s")) < 1e-9
                and abs(ctrl2.OPEN_PALM_HOLD_S - settings.get("win_tab_hold_s")) < 1e-9
                and abs(ctrl2.CLOSED_FIST_HOLD_S - settings.get("win_d_hold_s")) < 1e-9
+               and abs(ctrl2.FOUR_FINGERS_HOLD_S - settings.get("voice_hold_s")) < 1e-9
                and ctrl2.FIVE_PINCH_ENABLED == settings.get("five_pinch_enabled"))
     check("T5b", "重建面板后所有设置从磁盘恢复并应用到控制器",
           keys_match and applied, f"gain={ctrl2.gain}")

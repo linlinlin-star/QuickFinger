@@ -18,7 +18,7 @@ from updater import display_version, get_current_version
 # HighGUI 在部分 Windows 机器上显示非 ASCII 窗口标题会乱码，标题保持 ASCII。
 PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 560
-PANEL_H = 912
+PANEL_H = 946   # 默认视口高度：正好容纳全部内容（含「语音输入」触发时间一行）+ 4px 底边距
 PAD_X = 24
 SLIDER_X0 = PAD_X + 4
 SLIDER_X1 = PANEL_W - PAD_X - 4
@@ -55,6 +55,7 @@ DEFAULT_SETTINGS = {
     "click_cooldown_s": 0.45,
     "win_tab_hold_s": 3.0,
     "win_d_hold_s": 3.0,
+    "voice_hold_s": 0.0,          # 四指语音输入触发时间（秒）：0=立即触发，0~3
     "five_pinch_enabled": True,
     "zoom_gate_enabled": True,   # 保留历史设置兼容，不在面板单独展示
     "volume_speed": 1.0,
@@ -81,6 +82,7 @@ SETTING_LIMITS = {
     "click_cooldown_s": (0.15, 1.20),
     "win_tab_hold_s": (1.0, 5.0),
     "win_d_hold_s": (1.0, 5.0),
+    "voice_hold_s": (0.0, 3.0),
     "volume_speed": (0.25, 3.00),
     "brightness_speed": (0.25, 3.00),
     "zoom_speed": (0.25, 3.00),
@@ -117,6 +119,8 @@ SLIDERS = [
      "decimals": 2, "fmt": "{:.2f}s"},
     {"key": "win_d_hold_s", "label": "显示桌面", "min": 1.0, "max": 5.0, "step": 0.25,
      "decimals": 2, "fmt": "{:.2f}s"},
+    {"key": "voice_hold_s", "label": "语音输入", "min": 0.0, "max": 3.0, "step": 0.05,
+     "decimals": 2, "fmt": "{:.2f}s"},
     {"key": "volume_speed", "label": "音量", "min": 0.25, "max": 3.00, "step": 0.05,
      "decimals": 2, "fmt": "{:.2f}×"},
     {"key": "brightness_speed", "label": "亮度", "min": 0.25, "max": 3.00, "step": 0.05,
@@ -131,7 +135,7 @@ SLIDER_BY_KEY = {s["key"]: s for s in SLIDERS}
 SECTIONS = [
     ("指针", ["gain", "smooth", "jitter", "accel", "deadzone"]),
     ("滚动", ["swipe_steps", "swipe_repeat_s", "swipe_min_dist"]),
-    ("长按与冷却", ["click_cooldown_s", "win_tab_hold_s", "win_d_hold_s"]),
+    ("长按与冷却", ["click_cooldown_s", "win_tab_hold_s", "win_d_hold_s", "voice_hold_s"]),
 ]
 
 
@@ -374,6 +378,8 @@ class ControlPanel:
             c.OPEN_PALM_HOLD_S = float(value)
         elif key == "win_d_hold_s":
             c.CLOSED_FIST_HOLD_S = float(value)
+        elif key == "voice_hold_s":
+            c.FOUR_FINGERS_HOLD_S = max(0.0, float(value))
         elif key == "hold_seconds":
             c.OPEN_PALM_HOLD_S = float(value)
             c.CLOSED_FIST_HOLD_S = float(value)

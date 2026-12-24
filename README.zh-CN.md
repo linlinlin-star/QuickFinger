@@ -45,4 +45,4 @@ ISCC.exe /DAppVersion=0.0.3 ..\installer\QuickFinger.iss
 | <img src="docs/gestures/pointing_up.jpg" width="120" alt="食指指向"> | 食指指向 Pointing_Up（食指伸直、其余三指蜷起，自研几何） | 食指指向哪个方向（上 / 下 / 左 / 右）就映射对应方向键 ↑ / ↓ / ← / →，保持指向连续触发 |
 | <img src="docs/gestures/middle_up.jpg" width="120" alt="竖起中指"> | 竖起中指 Middle_Up（自研几何） | 长按约 1 秒进入 / 退出亮度模式；模式内拇指 + 食指捏合 = 亮度 −，拉开 = 亮度 + |
 | <img src="docs/gestures/six_up.jpg" width="120" alt="六手势（拇指和小指伸出）"> | 六手势 Six_Up（拇指 + 小指伸出，自研几何） | 长按约 1 秒进入 / 退出缩放模式；模式内拇指 + 食指捏合 = 缩小，拉开 = 放大 |
-| <img src="docs/gestures/four_fingers.jpg" width="120" alt="四指伸直、大拇指贴合掌心"> | 四指伸直 + 大拇指贴合掌心 Four_Fingers（自研几何） | 保持约 0.2 秒打开 Windows 语音输入（Win+H）；持续保持手势则一直输入，松开约 0.3 秒后自动停止 |
+| <img src="docs/gestures/four_fingers.jpg" width="120" alt="四指伸直、大拇指贴合掌心"> | 四指伸直 + 大拇指贴合掌心 Four_Fingers（自研几何） | 按设定触发时间（默认 0 秒，立即触发；可在控制面板「长按与冷却」中调整 0~3 秒）打开 Windows 语音输入（Win+H）；持续保持手势则一直输入，松开约 0.3 秒后自动停止 |

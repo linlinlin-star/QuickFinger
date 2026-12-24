@@ -1177,7 +1177,7 @@ class DynamicMouseController:
     FOUR_FINGERS_THUMB_MID_KEEP = 0.58
     FOUR_FINGERS_THUMB_CENTER_ON = 0.42 # 拇指尖到掌心距离 / 掌长
     FOUR_FINGERS_THUMB_CENTER_KEEP = 0.50
-    FOUR_FINGERS_HOLD_S = 0.20          # 连续保持多久开启（防误触）
+    FOUR_FINGERS_HOLD_S = 0.0           # 连续保持多久开启（控制面板「语音输入」滑块 0~3 秒；0=立即触发，默认 0）
     FOUR_FINGERS_RELEASE_S = 0.30       # 手势丢失后多久停止语音输入（容忍单帧抖动）
     # ---- 静态手势长按设定时长 → 系统快捷键（只在动态空闲时计时，松开/换手势即取消） ----
     #   张开手掌 Open_Palm  按住 OPEN_PALM_HOLD_S 秒（默认 3 秒）= Win+Tab（任务视图）
@@ -2845,7 +2845,8 @@ class DynamicMouseController:
             else:
                 if self._voice_hold_since is None:
                     self._voice_hold_since = clock
-                elif (clock - self._voice_hold_since) >= self.FOUR_FINGERS_HOLD_S:
+                # 触发时间=0 时当帧直接触发（不再等下一帧）；>0 时保持满该时长才触发
+                if (clock - self._voice_hold_since) >= self.FOUR_FINGERS_HOLD_S:
                     self._start_voice_input(clock)
         else:
             self._voice_hold_since = None
@@ -3768,7 +3769,7 @@ def capsule_display_state(controller, lang: str = "zh"):
         return _cap("four_fingers", "语音输入中", None)
     voice_since = getattr(controller, "_voice_hold_since", None)
     if voice_since is not None and getattr(controller, "static_gesture", "None") == "Four_Fingers":
-        hold_s = max(float(getattr(controller, "FOUR_FINGERS_HOLD_S", 0.20)), 1e-6)
+        hold_s = max(float(getattr(controller, "FOUR_FINGERS_HOLD_S", 0.0)), 1e-6)
         progress = max(0.0, min(1.0, (controller.clock - voice_since) / hold_s))
         return _cap("four_fingers", "开启语音输入", progress)
 
@@ -3996,6 +3997,7 @@ def run(args):
     controller.CLICK_COOLDOWN_S = float(settings.get("click_cooldown_s"))
     controller.OPEN_PALM_HOLD_S = float(settings.get("win_tab_hold_s"))
     controller.CLOSED_FIST_HOLD_S = float(settings.get("win_d_hold_s"))
+    controller.FOUR_FINGERS_HOLD_S = float(settings.get("voice_hold_s"))
     controller.FIVE_PINCH_ENABLED = bool(settings.get("five_pinch_enabled"))
     controller.VOLUME_SPEED = float(settings.get("volume_speed"))
     controller.VOLUME_TICK_INTERVAL = controller.VOLUME_TICK_INTERVAL_BASE / max(0.1, controller.VOLUME_SPEED)
