@@ -17,6 +17,8 @@ dist/
 mediapipe_demo/outputs/
 
 # 网上搜集的素材（图片/视频/预览图），不入库
+gesture_media/12-24/
+gesture_media/12-25/
 gesture_media/images/
 gesture_media/videos/
 gesture_media/two_fingers_more/images/
