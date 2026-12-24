@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""控制面板：实时滑块、开关、个人校准与更新入口（支持自由调整窗口大小）。"""
+"""控制面板：实时滑块、开关、个人校准、配置码与更新入口（支持自由调整窗口大小）。"""
 
 import json
 import os
@@ -13,12 +13,20 @@ import run_stream as rs
 from float_capsule import COMPACT_THRESHOLD as CAPSULE_COMPACT_THRESHOLD
 from gesture_mapping import DEFAULT_MAPPING, normalize_mapping
 from i18n import LANG_OPTIONS, normalize_lang, tr, tr_update_button, tr_updater
+from settings_code import (
+    SHARE_KEYS,
+    SettingsCodeError,
+    copy_to_clipboard,
+    decode_settings,
+    encode_settings,
+    read_clipboard,
+)
 from updater import display_version, get_current_version
 
 # HighGUI 在部分 Windows 机器上显示非 ASCII 窗口标题会乱码，标题保持 ASCII。
 PANEL_TITLE = "QuickFinger Control Panel"
 PANEL_W = 560
-PANEL_H = 946   # 默认视口高度：正好容纳全部内容（含「语音输入」触发时间一行）+ 4px 底边距
+PANEL_H = 1024  # 默认视口高度：正好容纳全部内容（含「配置码」区）+ 底边距
 PAD_X = 24
 SLIDER_X0 = PAD_X + 4
 SLIDER_X1 = PANEL_W - PAD_X - 4
@@ -234,6 +242,8 @@ class ControlPanel:
         self._scrollbar_drag = False
         self._scrollbar_grab = 0.0
         self._hover = None
+        self._share_code = ""        # 当前显示的配置码（生成 / 导入后才有）
+        self._code_msg = None        # 配置码状态：("copied",) / ("imported",) / ("copy_failed",) / ("error", reason)
         self._force_render = True
         self._cache_img = None
         self._cache_sig = None
@@ -324,7 +334,15 @@ class ControlPanel:
         self._button_rects["update_primary"] = (RIGHT - 186, uy, RIGHT - 82, ub_bottom)
         self._button_rects["open_release"] = (RIGHT - 72, uy, RIGHT, ub_bottom)
 
-        self._content_h = self._update_box[1]
+        # 配置码：一行「标签 + 状态 + 生成并复制 / 导入」，下面一行显示当前配置码（32 字符）
+        cy = self._update_box[1] + 10
+        self._code_box = (cy, cy + 64)
+        cb = cy + 34
+        self._button_rects["gen_code"] = (RIGHT - 224, cy, RIGHT - 84, cb)
+        self._button_rects["import_code"] = (RIGHT - 72, cy, RIGHT, cb)
+        self._code_text_y = cy + 42
+
+        self._content_h = self._code_box[1] + 8
         # 默认可视高度刚好容纳全部内容（且不小于 PANEL_H）
         self._canvas_h = max(self._content_h, PANEL_H)
 
@@ -402,6 +420,69 @@ class ControlPanel:
         self.apply_key("mapping", self.settings.get("mapping"))
         if self.tuner is not None:
             self.controller.set_victory_thresholds(self.tuner.controller_thresholds())
+
+    # ------------------------------------------------------------------ 配置码（分享 / 备份）
+    def _collect_share_values(self) -> dict:
+        """当前设置里进入配置码的那部分参数（不含界面语言与胶囊坐标）。"""
+        return {k: self.settings.get(k) for k in SHARE_KEYS}
+
+    def generate_code(self) -> str:
+        """把当前整套设置编码成配置码并复制到剪贴板，返回配置码。"""
+        code = encode_settings(self._collect_share_values())
+        self._share_code = code
+        self._code_msg = ("copied",) if copy_to_clipboard(code) else ("copy_failed",)
+        self._force_render = True
+        return code
+
+    def import_code(self, text=None) -> bool:
+        """解析并应用配置码（默认从剪贴板读取）；成功覆盖设置、立即生效并写盘，失败只提示不改设置。"""
+        raw = read_clipboard() if text is None else text
+        if raw is None or not str(raw).strip():
+            self._code_msg = ("error", "empty")
+            self._force_render = True
+            return False
+        try:
+            values = decode_settings(raw)
+        except SettingsCodeError as exc:
+            self._code_msg = ("error", exc.reason)
+            self._force_render = True
+            return False
+        for key in SHARE_KEYS:
+            if key in values:
+                self.settings.set(key, values[key])
+        self.settings.save()
+        self.apply_all()
+        self._share_code = encode_settings(self._collect_share_values())
+        self._code_msg = ("imported",)
+        self._force_render = True
+        return True
+
+    def _sync_code_state(self):
+        """设置一改，之前生成 / 导入的旧配置码就不再对应当前设置 → 自动清掉，避免抄到过期的码。"""
+        if not self._share_code:
+            return
+        if encode_settings(self._collect_share_values()) != self._share_code:
+            self._share_code = ""
+            self._code_msg = None
+
+    def _code_message_text(self, lang: str) -> str:
+        msg = self._code_msg
+        if not msg:
+            return ""
+        kind = msg[0]
+        if kind == "copied":
+            return tr("已复制到剪贴板", lang)
+        if kind == "imported":
+            return tr("已导入并应用", lang)
+        if kind == "copy_failed":
+            return tr("复制失败 · 请重试", lang)
+        reason = msg[1] if len(msg) > 1 else "format"
+        key = {
+            "empty": "剪贴板里没有配置码",
+            "checksum": "配置码校验失败",
+            "version": "配置码版本不支持",
+        }.get(reason, "配置码无效")
+        return tr(key, lang)
 
     # ------------------------------------------------------------------ 鼠标与视口坐标
     @staticmethod
@@ -618,6 +699,12 @@ class ControlPanel:
 
     def _click_button(self, name: str):
         self._force_render = True
+        if name == "gen_code":
+            self.generate_code()
+            return
+        if name == "import_code":
+            self.import_code()
+            return
         if name == "update_primary" and self.updater is not None:
             self.updater.primary_action()
             return
@@ -743,11 +830,13 @@ class ControlPanel:
         return (
             tuple(self.settings.values.get(k) for k in DEFAULT_SETTINGS),
             tpart, self.control_enabled, self._dragging, self._hover,
-            upart, (self._view_w, self._view_h), round(self._scale, 4),
+            upart, (self._share_code, self._code_msg),
+            (self._view_w, self._view_h), round(self._scale, 4),
             int(round(self._scroll_y * 4)), round(self._max_scroll(), 1),
         )
 
     def _render_logical(self) -> Image.Image:
+        self._sync_code_state()  # 设置改了就把过期的旧配置码清掉
         h = int(self._canvas_h)
         # 背景纵向微渐变
         t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
@@ -873,15 +962,39 @@ class ControlPanel:
         if pct > 0:
             d.rounded_rectangle([px0, py0, px0 + max(3, int((px1 - px0) * _clamp(pct / 100.0, 0, 1))),
                                  py1], radius=1, fill=ACCENT)
+
+        # 配置码：标签 + 状态文字 + 生成并复制 / 导入 + 当前码
+        cy0, cy1 = self._code_box
+        cf = self._font(13.5, True)
+        clabel = tr("配置码", lang)
+        d.text((PAD_X, cy0 + 9), clabel, font=cf, fill=TEXT_DIM)
+        msg_txt = self._code_message_text(lang)
+        if msg_txt:
+            mfx = PAD_X + d.textbbox((0, 0), clabel, font=cf)[2] + 10
+            mf = self._font(12.5)
+            max_w = self._button_rects["gen_code"][0] - 12 - mfx
+            if max_w > 24:
+                d.text((mfx, cy0 + 10), self._fit_text(d, msg_txt, mf, max_w), font=mf, fill=TEXT_MUTED)
+        self._draw_button(d, self._button_rects["gen_code"], tr("生成并复制", lang))
+        self._draw_button(d, self._button_rects["import_code"], tr("导入", lang))
+        if self._share_code:
+            code_font = self._font(13.0, True)
+            d.text((PAD_X, self._code_text_y), self._share_code, font=code_font, fill=ACCENT)
+        else:
+            hint_font = self._font(12.5)
+            d.text((PAD_X, self._code_text_y),
+                   self._fit_text(d, tr("当前设置未生成配置码", lang), hint_font, RIGHT - PAD_X),
+                   font=hint_font, fill=TEXT_MUTED)
         return img
 
     def render(self, force: bool = False) -> np.ndarray:
+        self._sync_code_state()
         self._sync_view_size()
         sig = self._signature()
         if not force and not self._force_render and self._cache_img is not None and sig == self._cache_sig:
             return self._cache_img
 
-        logical_sig = sig[:7]
+        logical_sig = sig[:8]
         if self._logical_canvas is None or self._logical_sig != logical_sig:
             self._logical_canvas = self._render_logical()
             self._logical_sig = logical_sig

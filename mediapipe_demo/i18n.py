@@ -147,6 +147,18 @@ EN = {
     "当前为默认映射": "Default mapping in use",
     "已自定义映射": "Custom mapping in use",
     "恢复默认": "Restore defaults",
+    # ---- 配置码（控制面板）----
+    "配置码": "Settings code",
+    "生成并复制": "Generate & copy",
+    "导入": "Import",
+    "已复制到剪贴板": "Copied to clipboard",
+    "已导入并应用": "Imported & applied",
+    "复制失败 · 请重试": "Copy failed · Try again",
+    "剪贴板里没有配置码": "No settings code in clipboard",
+    "配置码无效": "Invalid settings code",
+    "配置码校验失败": "Settings code checksum failed",
+    "配置码版本不支持": "Unsupported settings code version",
+    "当前设置未生成配置码": "No code generated yet",
 }
 
 # 英文里更短的动作名（给悬浮胶囊用，避免过长）：中文原文 -> 胶囊专用英文
