@@ -11,6 +11,8 @@ from PIL import Image, ImageDraw
 
 import run_stream as rs
 from float_capsule import COMPACT_THRESHOLD as CAPSULE_COMPACT_THRESHOLD
+from gesture_mapping import DEFAULT_MAPPING, normalize_mapping
+from i18n import LANG_OPTIONS, normalize_lang, tr, tr_update_button, tr_updater
 from updater import display_version, get_current_version
 
 # HighGUI 在部分 Windows 机器上显示非 ASCII 窗口标题会乱码，标题保持 ASCII。
@@ -63,6 +65,8 @@ DEFAULT_SETTINGS = {
     "capsule_size": 0.80,
     "capsule_x": -1,
     "capsule_y": -1,
+    "language": "zh",            # 界面语言：zh 中文 / en English
+    "mapping": dict(DEFAULT_MAPPING),  # 单次手势 → 单次动作映射（在 QuickFinger Mapping 窗口修改）
 }
 
 SETTING_LIMITS = {
@@ -144,6 +148,10 @@ class UserSettings:
         self.load()
 
     def _coerce(self, key: str, value):
+        if key == "language":
+            return normalize_lang(value)
+        if key == "mapping":
+            return normalize_mapping(value)
         if key in POS_KEYS:
             try:
                 return int(round(float(value)))
@@ -253,6 +261,11 @@ class ControlPanel:
         sec_h = 24
         row_h = 34
         group_gap = 8
+
+        # 顶栏右侧语言切换分段按钮（中文 | EN），位于状态文字左侧
+        lw, lh = 84, 26
+        lx1 = RIGHT - 74
+        self._lang_rect = (lx1 - lw, 11, lx1, 11 + lh)
 
         for title, keys in SECTIONS[:3]:
             self._draw_sec_pos = getattr(self, "_draw_sec_pos", {})
@@ -369,12 +382,18 @@ class ControlPanel:
             c.FIVE_PINCH_ENABLED = bool(value)
             if not c.FIVE_PINCH_ENABLED and getattr(c, "_drag_active", False):
                 c._stop_drag(c.clock, "disabled")
+        elif key == "language":
+            c.ui_lang = normalize_lang(value)
+        elif key == "mapping":
+            c.STATIC_CLICK = normalize_mapping(value)
 
     def apply_all(self):
         for spec in SLIDERS:
             self.apply_key(spec["key"], self.settings.get(spec["key"]))
         for key in BOOL_KEYS:
             self.apply_key(key, self.settings.get(key))
+        self.apply_key("language", self.settings.get("language"))
+        self.apply_key("mapping", self.settings.get("mapping"))
         if self.tuner is not None:
             self.controller.set_victory_thresholds(self.tuner.controller_thresholds())
 
@@ -498,6 +517,10 @@ class ControlPanel:
         lx, ly = self._to_logical(cx, cy)
 
         if event == cv2.EVENT_LBUTTONDOWN:
+            if self._inside(lx, ly, self._pad_rect(self._lang_rect, 3)):
+                mid = (self._lang_rect[0] + self._lang_rect[2]) / 2.0
+                self._set_language("zh" if lx < mid else "en")
+                return
             for key, row in self._slider_rows.items():
                 if self._inside(lx, ly, row["rect"]):
                     self._dragging = key
@@ -562,6 +585,19 @@ class ControlPanel:
             self.settings.save()
         self._force_render = True
 
+    def _lang(self) -> str:
+        return normalize_lang(self.settings.get("language"))
+
+    def _set_language(self, lang: str):
+        """切换界面语言（控制面板 / 预览 HUD / 悬浮胶囊 / 托盘共用）。"""
+        lang = normalize_lang(lang)
+        self._force_render = True
+        if lang == self._lang():
+            return
+        self.settings.set("language", lang)
+        self.apply_key("language", lang)
+        self.settings.save()
+
     def _toggle(self, key: str):
         self._force_render = True
         if key == "adaptive_enabled":
@@ -623,6 +659,25 @@ class ControlPanel:
         fill = (24, 24, 24) if on else (215, 215, 215)
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill)
 
+    def _draw_lang_switch(self, draw, lang: str):
+        """顶栏语言分段按钮：中文 | EN，当前语言高亮。"""
+        x0, y0, x1, y1 = [int(round(v)) for v in self._lang_rect]
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=(y1 - y0) // 2,
+                               fill=(26, 26, 26), outline=(52, 52, 52), width=1)
+        half = (x1 - x0) / 2.0
+        for i, (code, label) in enumerate(LANG_OPTIONS):
+            seg_x0 = x0 + i * half
+            seg_x1 = seg_x0 + half
+            active = (code == lang)
+            if active:
+                draw.rounded_rectangle([seg_x0 + 2, y0 + 2, seg_x1 - 2, y1 - 2],
+                                       radius=max(1, (y1 - y0) // 2 - 2), fill=(226, 226, 226))
+            f = self._font(12.5, bold=active)
+            bb = draw.textbbox((0, 0), label, font=f)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            draw.text(((seg_x0 + seg_x1 - tw) / 2 - bb[0], (y0 + y1 - th) / 2 - bb[1]),
+                      label, font=f, fill=(18, 18, 18) if active else TEXT_DIM)
+
     def _draw_slider(self, draw, key: str):
         spec = SLIDER_BY_KEY[key]
         row = self._slider_rows[key]
@@ -634,7 +689,7 @@ class ControlPanel:
         ty = row["track_y"]
         active = (self._dragging == key) or (self._hover == ("slider", key))
         label_color = (248, 248, 248) if active else TEXT
-        draw.text((PAD_X, top - 1), spec["label"], font=self._font(14.5, False), fill=label_color)
+        draw.text((PAD_X, top - 1), tr(spec["label"], self._lang()), font=self._font(14.5, False), fill=label_color)
         vtext = spec["fmt"].format(val)
         vcolor = (TEXT_DIM if not self.settings.get("capsule_enabled") else TEXT) if key == "capsule_size" else TEXT
         self._right_text(draw, SLIDER_X1, top, vtext, self._font(13.5, True), vcolor)
@@ -695,10 +750,12 @@ class ControlPanel:
         bg = np.repeat(row, PANEL_W, axis=1)
         img = Image.fromarray(bg, "RGB")
         d = ImageDraw.Draw(img)
+        lang = self._lang()
 
-        # 顶栏：品牌 + 简短状态
+        # 顶栏：品牌 + 语言切换 + 简短状态
         d.text((PAD_X, 13), "QuickFinger", font=self._font(20, True), fill=TEXT)
-        st = "接管中" if self.control_enabled else "已暂停"
+        self._draw_lang_switch(d, lang)
+        st = tr("接管中" if self.control_enabled else "已暂停", lang)
         sf = self._font(13, False)
         bb = d.textbbox((0, 0), st, font=sf)
         stw = bb[2] - bb[0]
@@ -713,16 +770,18 @@ class ControlPanel:
         switches_on_header = {"调节速度": self._volume_switch_rect[0],
                               "个人校准": self._adaptive_switch_rect[0]}
         for title, sy in self._section_headers().items():
-            d.text((PAD_X, sy + 2), title, font=sec_font, fill=TEXT_MUTED)
-            tw = d.textbbox((0, 0), title, font=sec_font)[2]
+            title_txt = tr(title, lang)
+            d.text((PAD_X, sy + 2), title_txt, font=sec_font, fill=TEXT_MUTED)
+            tw = d.textbbox((0, 0), title_txt, font=sec_font)[2]
             end_x = switches_on_header.get(title, RIGHT + 10) - 16
             if PAD_X + tw + 14 < end_x:
                 d.line([(PAD_X + tw + 12, sy + 13), (end_x, sy + 13)], fill=(28, 28, 28), width=1)
         # 调节速度右侧：反转 + 开关
         vf = self._font(12.5, False)
-        vbb = d.textbbox((0, 0), "反转", font=vf)
+        invert_txt = tr("反转", lang)
+        vbb = d.textbbox((0, 0), invert_txt, font=vf)
         d.text((self._volume_switch_rect[0] - 10 - (vbb[2] - vbb[0]), self._volume_switch_rect[1] + 3),
-               "反转", font=vf, fill=TEXT_DIM)
+               invert_txt, font=vf, fill=TEXT_DIM)
         self._draw_switch(d, self._volume_switch_rect, bool(self.settings.get("volume_invert")))
 
         # 滑块
@@ -732,11 +791,11 @@ class ControlPanel:
         # 五指捏合 / 悬浮胶囊 开关行
         r1_top, r1_bot = self._five_row_y
         ry = (r1_top + r1_bot) // 2 - 10
-        d.text((PAD_X, ry - 2), "五指捏合", font=self._font(14.5), fill=TEXT)
+        d.text((PAD_X, ry - 2), tr("五指捏合", lang), font=self._font(14.5), fill=TEXT)
         self._draw_switch(d, self._toggle_rects["five_pinch_enabled"],
                           bool(self.settings.get("five_pinch_enabled")))
         cap_label_x = RIGHT // 2 + 26
-        d.text((cap_label_x, ry - 2), "悬浮胶囊", font=self._font(14.5), fill=TEXT)
+        d.text((cap_label_x, ry - 2), tr("悬浮胶囊", lang), font=self._font(14.5), fill=TEXT)
         self._draw_switch(d, self._capsule_switch_rect, bool(self.settings.get("capsule_enabled")))
 
         # 个人校准：开关 + 简短状态 + 两个按钮
@@ -745,17 +804,20 @@ class ControlPanel:
         self._draw_switch(d, self._adaptive_switch_rect, on)
         if t is not None:
             if t.calibrating:
-                hint = "校准中"
+                hint = tr("校准中", lang)
             else:
                 n = len(getattr(t, "samples", []) or [])
-                hint = f"{n} 样本" if n > 0 else ""
+                if n > 0:
+                    hint = (f"{n} sample" + ("" if n == 1 else "s")) if lang == "en" else f"{n} 样本"
+                else:
+                    hint = ""
             if hint:
                 hf = self._font(12.5)
                 d.text((self._adaptive_switch_rect[0] - 12 - (d.textbbox((0, 0), hint, font=hf)[2]),
                         self._adaptive_switch_rect[1] + 3), hint, font=hf, fill=TEXT_MUTED)
-            cal_label = "取消校准" if t.calibrating else "校准剪刀手"
+            cal_label = tr("取消校准" if t.calibrating else "校准剪刀手", lang)
             self._draw_button(d, self._button_rects["calibrate"], cal_label, primary=t.calibrating)
-            self._draw_button(d, self._button_rects["reset_adaptive"], "重置")
+            self._draw_button(d, self._button_rects["reset_adaptive"], tr("重置", lang))
             if t.calibrating:
                 ay1 = self._button_rects["calibrate"][3]
                 bx0, bx1 = PAD_X, self._button_rects["reset_adaptive"][2]
@@ -775,25 +837,28 @@ class ControlPanel:
                 u = None
         cur_ver = (u or {}).get("current_version") or get_current_version()
         ver_text = f"v{str(cur_ver).lstrip('v')}" if cur_ver else ""
-        d.text((PAD_X, uy0 + 9), "更新", font=self._font(13.5, True), fill=TEXT_DIM)
+        uf = self._font(13.5, True)
+        ulabel = tr("更新", lang)
+        d.text((PAD_X, uy0 + 9), ulabel, font=uf, fill=TEXT_DIM)
         if ver_text:
-            vx = PAD_X + 38
+            vx = PAD_X + d.textbbox((0, 0), ulabel, font=uf)[2] + 10
             d.text((vx, uy0 + 9), ver_text, font=self._font(12.5), fill=TEXT_MUTED)
             msg_x = vx + d.textbbox((0, 0), ver_text, font=self._font(12.5))[2] + 10
         else:
-            msg_x = PAD_X + 42
+            msg_x = PAD_X + d.textbbox((0, 0), ulabel, font=uf)[2] + 12
         msg = ""
         if u is not None and u.get("state") not in (None, "idle"):
             msg = str(u.get("message") or u.get("primary_label") or "")
         if msg:
+            msg = tr_updater(msg, lang)
             mf = self._font(12.5)
             max_w = self._button_rects["update_primary"][0] - 12 - msg_x
             d.text((msg_x, uy0 + 10), self._fit_text(d, msg, mf, max(20, max_w)), font=mf, fill=TEXT_MUTED)
         plabel = (u or {}).get("primary_label") or "检查更新"
-        pshort = {"检查更新": "检查", "打开发布页": "发布页"}.get(plabel, plabel)
+        pshort = tr_update_button(plabel, lang)
         self._draw_button(d, self._button_rects["update_primary"], pshort,
                           primary=bool(u and u.get("primary_action") in ("download", "install", "restart")))
-        self._draw_button(d, self._button_rects["open_release"], "发布页")
+        self._draw_button(d, self._button_rects["open_release"], tr("发布页", lang))
         pct = int((u or {}).get("progress_pct", 0) or 0)
         px0 = self._button_rects["update_primary"][0]
         px1 = self._button_rects["open_release"][2]

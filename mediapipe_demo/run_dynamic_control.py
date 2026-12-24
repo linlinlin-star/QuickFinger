@@ -75,6 +75,15 @@ from mediapipe.tasks.python import vision
 import run_stream as rs
 from control_panel import ControlPanel, PANEL_TITLE, PANEL_W, PANEL_H, UserSettings
 from float_capsule import FloatingCapsule
+from gesture_mapping import (
+    DEFAULT_MAPPING,
+    MAPPABLE_GESTURES,
+    action_label,
+    gesture_label,
+    normalize_mapping,
+)
+from i18n import normalize_lang, tr, tr_capsule, tr_toast, tr_updater
+from mapping_panel import MappingPanel, MAPPING_TITLE, MAP_W, MAP_H
 from personal_adapt import VictoryPersonalTuner
 from tray_app import TrayApp, TrayState
 from updater import UpdateManager, get_current_version
@@ -1469,6 +1478,9 @@ class DynamicMouseController:
         self.toast_color = CYAN
         self.toast_time = -99.0
         self.clock = 0.0
+        self.ui_lang = "zh"          # 界面语言（控制面板 / 托盘 / 悬浮胶囊同步）：zh / en
+        # 单次手势 → 单次动作映射（默认=类属性 STATIC_CLICK；可在托盘「修改映射…」窗口里互换）
+        self.STATIC_CLICK = dict(DEFAULT_MAPPING)
 
     def set_frame_size(self, w: int, h: int):
         if w > 0 and h > 0:
@@ -1480,7 +1492,7 @@ class DynamicMouseController:
         self.action_log.append(entry)
 
     def _toast(self, msg, color, clock):
-        self.toast_msg = msg
+        self.toast_msg = tr_toast(msg, getattr(self, "ui_lang", "zh"))
         self.toast_color = color
         self.toast_time = clock
 
@@ -2578,39 +2590,29 @@ class DynamicMouseController:
                       x=int(round(self.x)), y=int(round(self.y)))
 
     def _fire_static_click(self, click_btn: str, gesture: str, clock):
-        """静态手势点击：Victory=左键单击，ILoveYou=右键单击，Thumb_Up=左键双击。"""
+        """单次手势动作：按当前映射（self.STATIC_CLICK）触发 左键单击 / 右键单击 / 左键双击 / Enter 回车。"""
         if click_btn == "right":
             self.backend.right_click()
             self.click_counts["right"] += 1
-            self.last_click_time = clock
-            self.last_clicked_gesture = gesture
-            self._toast("我爱你手势 · 右键单击", ROSE, clock)
-            self._log(clock, "right_click", gesture=gesture,
-                      x=int(round(self.x)), y=int(round(self.y)))
+            log_action, color = "right_click", ROSE
         elif click_btn == "double":
             self.backend.double_click()
             self.click_counts["double"] += 1
-            self.last_click_time = clock
-            self.last_clicked_gesture = gesture
-            self._toast("点赞 · 左键双击", MINT, clock)
-            self._log(clock, "double_click", gesture=gesture,
-                      x=int(round(self.x)), y=int(round(self.y)))
+            log_action, color = "double_click", MINT
         elif click_btn == "enter":
             self.backend.enter_key()
             self.click_counts["enter"] += 1
-            self.last_click_time = clock
-            self.last_clicked_gesture = gesture
-            self._toast("摇滚手势 · Enter 回车", ORANGE, clock)
-            self._log(clock, "enter_key", gesture=gesture,
-                      x=int(round(self.x)), y=int(round(self.y)))
+            log_action, color = "enter_key", ORANGE
         else:
             self.backend.left_click()
             self.click_counts["left"] += 1
-            self.last_click_time = clock
-            self.last_clicked_gesture = gesture
-            self._toast("剪刀手 · 左键单击", VIOLET, clock)
-            self._log(clock, "left_click", gesture=gesture,
-                      x=int(round(self.x)), y=int(round(self.y)))
+            log_action, color = "left_click", VIOLET
+        self.last_click_time = clock
+        self.last_clicked_gesture = gesture
+        # 中文原文给 _toast 翻译：手势名 · 动作名（例如「点赞 · 左键双击」「剪刀手 · 右键单击」）
+        self._toast(f"{gesture_label(gesture)} · {action_label(click_btn)}", color, clock)
+        self._log(clock, log_action, gesture=gesture,
+                  x=int(round(self.x)), y=int(round(self.y)))
 
     def _start_voice_input(self, clock):
         """四指手势保持达到时长：发送一次 Win+H 打开 Windows 语音输入。"""
@@ -2806,10 +2808,12 @@ class DynamicMouseController:
                 # （滚动保持/宽限期），也允许左键单击（见 VICTORY_TRUST_LABEL 注释里的日志标定）
                 trusted = bool(self.VICTORY_TRUST_LABEL and self.static_gesture == "Victory"
                                and g == "Victory" and vic_geo)
-                allow_fire = (trusted if click_btn not in ("double", "enter") else False) or allowed
-                if click_btn == "double":
+                # 就绪判定按「手势」而不是按「动作」：映射互换后（例如点赞→左键单击 / 剪刀手→左键双击）
+                # 点赞/摇滚仍然走各自的几何保持时间，剪刀手/我爱你仍然走 allowed（或 trusted）。
+                allow_fire = trusted or allowed
+                if self.static_gesture == "Thumb_Up":
                     allow_fire = allow_fire and thumb_ready
-                elif click_btn == "enter":
+                elif self.static_gesture == "Rock":
                     allow_fire = allow_fire and rock_ready
                 if (self._click_done_gesture != self.static_gesture and allow_fire
                         and clock - self.last_click_time >= self.CLICK_COOLDOWN_S):
@@ -3289,10 +3293,25 @@ def _hud_guide_btn_rect(w: int, h: int):
     return (x1 - bw - pad, y0 - pad, x1 + pad, y0 + bw + pad)
 
 
+def _fit_pil_text(draw, text: str, font, max_w: int) -> str:
+    """PIL 文本放不下时截断加省略号（防止 HUD / 手势说明 / 英文长文案溢出）。"""
+    text = str(text or "")
+    if not text:
+        return ""
+    if draw.textbbox((0, 0), text, font=font)[2] <= max_w:
+        return text
+    ell = "…"
+    while text and draw.textbbox((0, 0), text + ell, font=font)[2] > max_w:
+        text = text[:-1]
+    text = text.rstrip()
+    return (text + ell) if text else ""
+
+
 def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController,
                      frame_idx: int, fps_val: float, latency_ms: float,
                      control_enabled: bool, show_guide: bool = False,
-                     debug_metrics: bool = False) -> np.ndarray:
+                     debug_metrics: bool = False, lang: str = "zh") -> np.ndarray:
+    lang = normalize_lang(lang)
     h, w = frame.shape[:2]
     # 以宽度为基准缩放界面（960x540 时 s=1，避免 540p 下文字过小）
     s = w / 960.0
@@ -3381,78 +3400,89 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     prog = 0.0
 
     if not control_enabled and not (volume_mode or brightness_mode or zoom_mode):
-        big = "已暂停"
+        big = tr("已暂停", lang)
         card_accent = (150, 160, 172)
     elif volume_mode:
         card_accent = CYAN
         if volume_recent and controller.last_volume_direction == "up":
-            big = "音量 +"
+            big = tr("音量 +", lang)
         elif volume_recent and controller.last_volume_direction == "down":
-            big = "音量 -"
+            big = tr("音量 -", lang)
         else:
-            big = "音量模式"
-            sub = "" if controller._volume_armed else "先捏合"
+            big = tr("音量模式", lang)
+            sub = "" if controller._volume_armed else tr("先捏合", lang)
     elif brightness_mode:
         card_accent = AMBER
         if brightness_recent and controller.last_brightness_direction == "up":
-            big = "亮度 +"
+            big = tr("亮度 +", lang)
         elif brightness_recent and controller.last_brightness_direction == "down":
-            big = "亮度 -"
+            big = tr("亮度 -", lang)
         else:
-            big = "亮度模式"
-            sub = "" if controller._volume_armed else "先捏合"
+            big = tr("亮度模式", lang)
+            sub = "" if controller._volume_armed else tr("先捏合", lang)
     elif zoom_mode:
         card_accent = MINT
         last_zd = getattr(controller, "last_zoom_direction", None)
         if zoom_recent and last_zd == "in":
-            big = "放大"
+            big = tr("放大", lang)
         elif zoom_recent and last_zd == "out":
-            big, card_accent = "缩小", ORANGE
+            big, card_accent = tr("缩小", lang), ORANGE
         else:
-            big = "缩放模式"
-            sub = "" if controller._volume_armed else "先捏合"
+            big = tr("缩放模式", lang)
+            sub = "" if controller._volume_armed else tr("先捏合", lang)
     elif getattr(controller, "voice_input_active", False):
         card_accent = SKY
-        big = "语音输入中"
+        big = tr("语音输入中", lang)
         show_bar, prog = True, 1.0
     elif getattr(controller, "_voice_hold_since", None) is not None and st_now == "Four_Fingers":
         card_accent = SKY
         hold_s = max(controller.FOUR_FINGERS_HOLD_S, 1e-6)
         held = max(0.0, min(hold_s, controller.clock - controller._voice_hold_since))
-        big, sub = "开启语音", f"{held:.1f}s"
+        big, sub = tr("开启语音", lang), f"{held:.1f}s"
         show_bar, prog = True, held / hold_s
     elif pose == "pinch":
-        big = "捏合移动"
+        big = tr("捏合移动", lang)
     elif pose == "two_finger":
         recent_dir = controller.last_swipe_direction if (controller.clock - controller.last_swipe_time) <= 0.7 else None
-        big = f"滚动 {SWIPE_ARROWS[recent_dir]}" if recent_dir else "双指滚动"
+        if recent_dir:
+            scroll_word = "Scroll" if lang == "en" else "滚动"
+            big = f"{scroll_word} {SWIPE_ARROWS[recent_dir]}"
+        else:
+            big = tr("双指滚动", lang)
         card_accent = AMBER
     elif pose == "five_pinch":
-        big = "拖动中" if controller._drag_active else "五指抓取"
+        big = tr("拖动中" if controller._drag_active else "五指抓取", lang)
         card_accent = VIOLET
     elif st_now == "Pointing_Up":
         card_accent = CYAN
         arrow_d = getattr(controller, "arrow_direction", None)
-        big = f"方向键 {SWIPE_ARROWS.get(arrow_d, '')}" if arrow_d else "食指指向"
+        big = f"{tr('方向键', lang)} {SWIPE_ARROWS.get(arrow_d, '')}" if arrow_d else tr("食指指向", lang)
     elif hold_key in controller.STATIC_HOLD:
         hs = controller.STATIC_HOLD[hold_key]
         card_accent = hs["color"]
         hold_s = max(controller.hold_duration_s(hold_key), 1e-6)
         held = max(0.0, min(hold_s, controller.clock - controller._hold_start))
-        short_cn = {"Open_Palm": "展示后台", "Closed_Fist": "显示桌面"}.get(hold_key, hs["cn"])
-        big = short_cn
+        short_text = {"Open_Palm": "展示后台", "Closed_Fist": "显示桌面"}.get(hold_key, hs["cn"])
+        big = tr(short_text, lang)
         sub = f"{held:.1f}s" if not controller._hold_fired else ""
         show_bar = not controller._hold_fired
         prog = held / hold_s
     elif click_recent and controller.last_clicked_gesture in ("Thumb_Up", "Victory", "ILoveYou", "Rock"):
-        big, card_accent = {
-            "Thumb_Up": ("左键双击", MINT), "Victory": ("左键单击", VIOLET),
-            "ILoveYou": ("右键单击", ROSE), "Rock": ("Enter", ORANGE),
-        }[controller.last_clicked_gesture]
+        # 文案按「当前映射」生成：同一个手势被改绑后，HUD 显示的是它现在触发的动作
+        _click_act = normalize_mapping(getattr(controller, "STATIC_CLICK", None)).get(
+            controller.last_clicked_gesture, "left")
+        click_text, card_accent = {
+            "left": ("左键单击", VIOLET), "right": ("右键单击", ROSE),
+            "double": ("左键双击", MINT), "enter": ("Enter", ORANGE),
+        }[_click_act]
+        big = tr(click_text, lang)
     elif st_now == "Rock":
-        big, sub, card_accent = "摇滚手势", "Enter", ORANGE
+        _rock_act = normalize_mapping(getattr(controller, "STATIC_CLICK", None)).get("Rock", "enter")
+        _rock_sub = {"left": "左键单击", "right": "右键单击",
+                     "double": "左键双击", "enter": "Enter"}[_rock_act]
+        big, sub, card_accent = tr("摇滚手势", lang), tr(_rock_sub, lang), ORANGE
     else:
-        big = "等待手势"
+        big = tr("等待手势", lang)
 
     # ---- 左上：单颗胶囊状态条 ----
     x0, y0 = int(18 * s), int(16 * s)
@@ -3466,10 +3496,18 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     if sub:
         sbb = d.textbbox((0, 0), sub, font=sf)
         sw = sbb[2] - sbb[0]
-    pw = int(36 * s) + bw + ((int(12 * s) + sw) if sub else 0) + int(20 * s)
     gx1 = w - int(18 * s)
     gx0 = gx1 - int(34 * s)
-    pw = max(int(112 * s), min(pw, gx0 - x0 - int(14 * s)))
+    max_pw = max(int(112 * s), gx0 - x0 - int(14 * s))
+    extra_w = (int(12 * s) + sw) if sub else 0
+    max_bw = max(int(36 * s), max_pw - int(36 * s) - int(20 * s) - extra_w)
+    if bw > max_bw:
+        # 文案过长（尤其英文）时截断加省略号，避免超出胶囊边界
+        big = _fit_pil_text(d, big, bf, max_bw)
+        bb = d.textbbox((0, 0), big, font=bf)
+        bw, bbo = bb[2] - bb[0], bb[1]
+    pw = int(36 * s) + bw + extra_w + int(20 * s)
+    pw = max(int(112 * s), min(pw, max_pw))
     d.rounded_rectangle([x0, y0, x0 + pw, y0 + ph], radius=int(ph // 2),
                         fill=(10, 13, 18, 205), outline=(255, 255, 255, 48), width=max(1, int(1.2 * s)))
     dot_x, dot_y = x0 + int(20 * s), y0 + ph // 2
@@ -3515,36 +3553,66 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
     if show_guide:
         open_hold_s = controller.hold_duration_s("Open_Palm")
         fist_hold_s = controller.hold_duration_s("Closed_Fist")
-        items = [
-            ("捏合", "移动鼠标", "pinch"),
-            ("双指并拢", "方向滚动", "two_finger"),
-            ("五指捏合", "拖动 / 框选", "five_pinch"),
-            ("点赞", "左键双击", "Thumb_Up"),
-            ("剪刀手", "左键单击", "Victory"),
-            ("我爱你", "右键单击", "ILoveYou"),
-            ("摇滚", "Enter 回车", "Rock"),
-            ("张开手掌", f"长按 {open_hold_s:g}s 任务视图", "Open_Palm"),
-            ("握拳", f"长按 {fist_hold_s:g}s 显示桌面", "Closed_Fist"),
-            ("倒赞长按", "音量模式", "Thumb_Down"),
-            ("竖中指长按", "亮度模式", "Middle_Up"),
-            ("六手势长按", "缩放模式", "Six_Up"),
-            ("食指指向", "方向键", "Pointing_Up"),
-            ("四指按住", "语音输入", "Four_Fingers"),
-        ]
-        pw2 = int(320 * s)
+        # 4 个单次手势的动作文案跟随当前映射（「修改映射」里改绑后，说明浮层同步变化）
+        _guide_map = normalize_mapping(getattr(controller, "STATIC_CLICK", None))
+        _guide_act_en = {"left": "Left click", "right": "Right click",
+                         "double": "Left double-click", "enter": "Enter"}
+        _guide_act_zh = {"left": "左键单击", "right": "右键单击",
+                         "double": "左键双击", "enter": "Enter 回车"}
+        if lang == "en":
+            items = [
+                ("Pinch", "Move cursor", "pinch"),
+                ("Two fingers", "Scroll by direction", "two_finger"),
+                ("Five-finger pinch", "Drag / select", "five_pinch"),
+                (gesture_label("Thumb_Up", "en"), _guide_act_en[_guide_map["Thumb_Up"]], "Thumb_Up"),
+                (gesture_label("Victory", "en"), _guide_act_en[_guide_map["Victory"]], "Victory"),
+                (gesture_label("ILoveYou", "en"), _guide_act_en[_guide_map["ILoveYou"]], "ILoveYou"),
+                (gesture_label("Rock", "en"), _guide_act_en[_guide_map["Rock"]], "Rock"),
+                ("Open palm", f"Hold {open_hold_s:g}s: Task view", "Open_Palm"),
+                ("Fist", f"Hold {fist_hold_s:g}s: Show desktop", "Closed_Fist"),
+                ("Thumbs down hold", "Volume mode", "Thumb_Down"),
+                ("Middle up hold", "Brightness mode", "Middle_Up"),
+                ("Six hold", "Zoom mode", "Six_Up"),
+                ("Pointing", "Arrow keys", "Pointing_Up"),
+                ("Four fingers", "Voice input", "Four_Fingers"),
+            ]
+        else:
+            items = [
+                ("捏合", "移动鼠标", "pinch"),
+                ("双指并拢", "方向滚动", "two_finger"),
+                ("五指捏合", "拖动 / 框选", "five_pinch"),
+                (gesture_label("Thumb_Up", "zh"), _guide_act_zh[_guide_map["Thumb_Up"]], "Thumb_Up"),
+                (gesture_label("Victory", "zh"), _guide_act_zh[_guide_map["Victory"]], "Victory"),
+                (gesture_label("ILoveYou", "zh"), _guide_act_zh[_guide_map["ILoveYou"]], "ILoveYou"),
+                (gesture_label("Rock", "zh"), _guide_act_zh[_guide_map["Rock"]], "Rock"),
+                ("张开手掌", f"长按 {open_hold_s:g}s 任务视图", "Open_Palm"),
+                ("握拳", f"长按 {fist_hold_s:g}s 显示桌面", "Closed_Fist"),
+                ("倒赞长按", "音量模式", "Thumb_Down"),
+                ("竖中指长按", "亮度模式", "Middle_Up"),
+                ("六手势长按", "缩放模式", "Six_Up"),
+                ("食指指向", "方向键", "Pointing_Up"),
+                ("四指按住", "语音输入", "Four_Fingers"),
+            ]
+        # 英文文案更长，说明浮层略加宽，保证左右两列不重叠
+        pw2 = int((356 if lang == "en" else 320) * s)
         px1 = w - int(18 * s)
         px0 = max(int(12 * s), px1 - pw2)
         py0 = int(64 * s)
         row_h2 = int(27 * s)
-        ph2 = min(int(46 * s) + len(items) * row_h2 + int(12 * s), h - py0 - int(14 * s))
+        ph2 = min(int(44 * s) + len(items) * row_h2 + int(22 * s), h - py0 - int(14 * s))
         d.rounded_rectangle([px0, py0, px1, py0 + ph2], radius=int(16 * s),
                             fill=(8, 12, 18, 224), outline=(120, 150, 176, 140), width=max(1, int(1.2 * s)))
-        d.text((px0 + int(18 * s), py0 + int(12 * s)), "手势说明",
+        d.text((px0 + int(18 * s), py0 + int(12 * s)), tr("手势说明", lang),
                font=rs.font(rs.FONT_BOLD, 17 * s), fill=(255, 255, 255, 255))
-        d.text((px1 - int(62 * s), py0 + int(14 * s)), "H 关闭",
-               font=rs.font(rs.FONT_REG, 12 * s), fill=(160, 180, 198, 255))
+        hint_txt = tr("H 关闭", lang)
+        hfnt = rs.font(rs.FONT_REG, 12 * s)
+        hb = d.textbbox((0, 0), hint_txt, font=hfnt)
+        d.text((px1 - int(18 * s) - (hb[2] - hb[0]), py0 + int(14 * s)), hint_txt,
+               font=hfnt, fill=(160, 180, 198, 255))
         active_keys = {controller.stable_pose, st_now, hold_key}
         iy = py0 + int(44 * s)
+        act_max = int(pw2 * 0.48)
+        gname_max = max(int(40 * s), pw2 - int(36 * s) - act_max - int(10 * s))
         for idx, (gname, act, gkey) in enumerate(items):
             yy = iy + idx * row_h2
             if yy + row_h2 > py0 + ph2 - int(22 * s):
@@ -3555,10 +3623,12 @@ def annotate_dynamic(frame: np.ndarray, info, controller: DynamicMouseController
                                     radius=int(7 * s), fill=(30, 48, 64, 230))
             nf = rs.font(rs.FONT_BOLD if is_on else rs.FONT_REG, 12.5 * s)
             af = rs.font(rs.FONT_REG, 12 * s)
-            d.text((px0 + int(18 * s), yy + int(4 * s)), gname, font=nf,
+            gname_s = _fit_pil_text(d, gname, nf, gname_max)
+            act_s = _fit_pil_text(d, act, af, act_max)
+            d.text((px0 + int(18 * s), yy + int(4 * s)), gname_s, font=nf,
                    fill=(255, 255, 255, 255) if is_on else (222, 230, 238, 255))
-            ab = d.textbbox((0, 0), act, font=af)
-            d.text((px1 - int(18 * s) - (ab[2] - ab[0]), yy + int(4 * s)), act, font=af,
+            ab = d.textbbox((0, 0), act_s, font=af)
+            d.text((px1 - int(18 * s) - (ab[2] - ab[0]), yy + int(4 * s)), act_s, font=af,
                    fill=(*CYAN, 255) if is_on else (168, 186, 204, 255))
 
     # ---- 右下：短暂操作反馈（与状态胶囊重复时不画） ----
@@ -3621,89 +3691,95 @@ CAPSULE_STATIC_INFO = {
 }
 
 
-def capsule_display_state(controller):
+def capsule_display_state(controller, lang: str = "zh"):
     """根据控制器当前状态返回 (手势图标名, 操作名称, 长按进度或 None)。
 
     优先级：音量/亮度模式（含退出长按）> 动态手势（五指捏合拖动 > 捏合移动 > 双指滚动）> 长按计时（带光圈）
     > 静态手势（点击/缩放/张开手掌/握拳）> 待机。长按动作的进度与控制器触发
     快捷键使用该动作自己的保持时间（hold_duration_s），进度到 1 的瞬间正好触发。
+    lang: "zh" 中文 / "en" English（悬浮胶囊文案随界面语言切换）。
     """
+    lang = normalize_lang(lang)
+
+    def _cap(icon_key, text, progress):
+        return (icon_key, tr_capsule(text, lang), progress)
+
     volume_mode = bool(getattr(controller, "volume_mode", False))
     if volume_mode:
         hold_g = getattr(controller, "_hold_gesture", None)
         if hold_g == "Thumb_Down":
             if getattr(controller, "_hold_fired", False):
-                return ("volume", "关闭音量模式", 1.0)
+                return _cap("volume", "关闭音量模式", 1.0)
             try:
                 progress = float(controller.hold_progress())
             except Exception:
                 progress = 0.0
-            return ("volume", "退出音量模式", max(0.0, min(1.0, progress)))
+            return _cap("volume", "退出音量模式", max(0.0, min(1.0, progress)))
         recent = (controller.clock - getattr(controller, "last_volume_time", -99.0)) <= 0.7
         if recent and getattr(controller, "last_volume_direction", None) == "up":
-            return ("volume_up", "音量 +", None)
+            return _cap("volume_up", "音量 +", None)
         if recent and getattr(controller, "last_volume_direction", None) == "down":
-            return ("volume_down", "音量 -", None)
+            return _cap("volume_down", "音量 -", None)
         if getattr(controller, "_volume_armed", False):
-            return ("volume", "音量模式 · 调节中", None)
-        return ("volume", "音量模式", None)
+            return _cap("volume", "音量模式 · 调节中", None)
+        return _cap("volume", "音量模式", None)
 
     brightness_mode = bool(getattr(controller, "brightness_mode", False))
     if brightness_mode:
         hold_g = getattr(controller, "_hold_gesture", None)
         if hold_g == "Middle_Up":
             if getattr(controller, "_hold_fired", False):
-                return ("brightness", "关闭亮度模式", 1.0)
+                return _cap("brightness", "关闭亮度模式", 1.0)
             try:
                 progress = float(controller.hold_progress())
             except Exception:
                 progress = 0.0
-            return ("brightness", "退出亮度模式", max(0.0, min(1.0, progress)))
+            return _cap("brightness", "退出亮度模式", max(0.0, min(1.0, progress)))
         recent = (controller.clock - getattr(controller, "last_brightness_time", -99.0)) <= 0.7
         if recent and getattr(controller, "last_brightness_direction", None) == "up":
-            return ("brightness_up", "亮度 +", None)
+            return _cap("brightness_up", "亮度 +", None)
         if recent and getattr(controller, "last_brightness_direction", None) == "down":
-            return ("brightness_down", "亮度 -", None)
+            return _cap("brightness_down", "亮度 -", None)
         if getattr(controller, "_volume_armed", False) or getattr(controller, "_brightness_armed", False):
-            return ("brightness", "亮度模式 · 调节中", None)
-        return ("brightness", "亮度模式", None)
+            return _cap("brightness", "亮度模式 · 调节中", None)
+        return _cap("brightness", "亮度模式", None)
 
     zoom_mode = bool(getattr(controller, "zoom_mode", False))
     if zoom_mode:
         hold_g = getattr(controller, "_hold_gesture", None)
         if hold_g == "Six_Up":
             if getattr(controller, "_hold_fired", False):
-                return ("zoom", "关闭缩放模式", 1.0)
+                return _cap("zoom", "关闭缩放模式", 1.0)
             try:
                 progress = float(controller.hold_progress())
             except Exception:
                 progress = 0.0
-            return ("zoom", "退出缩放模式", max(0.0, min(1.0, progress)))
+            return _cap("zoom", "退出缩放模式", max(0.0, min(1.0, progress)))
         recent = (controller.clock - getattr(controller, "last_zoom_time", -99.0)) <= 0.7
         if recent and getattr(controller, "last_zoom_direction", None) == "in":
-            return ("zoom_up", "放大 +", None)
+            return _cap("zoom_up", "放大 +", None)
         if recent and getattr(controller, "last_zoom_direction", None) == "out":
-            return ("zoom_down", "缩小 -", None)
+            return _cap("zoom_down", "缩小 -", None)
         if getattr(controller, "_volume_armed", False) or getattr(controller, "_zoom_armed", False):
-            return ("zoom", "缩放模式 · 调节中", None)
-        return ("zoom", "缩放模式", None)
+            return _cap("zoom", "缩放模式 · 调节中", None)
+        return _cap("zoom", "缩放模式", None)
 
     if getattr(controller, "voice_input_active", False):
-        return ("four_fingers", "语音输入中", None)
+        return _cap("four_fingers", "语音输入中", None)
     voice_since = getattr(controller, "_voice_hold_since", None)
     if voice_since is not None and getattr(controller, "static_gesture", "None") == "Four_Fingers":
         hold_s = max(float(getattr(controller, "FOUR_FINGERS_HOLD_S", 0.20)), 1e-6)
         progress = max(0.0, min(1.0, (controller.clock - voice_since) / hold_s))
-        return ("four_fingers", "开启语音输入", progress)
+        return _cap("four_fingers", "开启语音输入", progress)
 
     pose = getattr(controller, "stable_pose", "None")
     if pose == "five_pinch" or getattr(controller, "_drag_active", False):
-        return ("five_pinch", "按住拖动" if getattr(controller, "_drag_active", False) else "五指捏合", None)
+        return _cap("five_pinch", "按住拖动" if getattr(controller, "_drag_active", False) else "五指捏合", None)
     if pose == "pinch":
-        return ("pinch", "移动指针", None)
+        return _cap("pinch", "移动指针", None)
     if pose == "two_finger":
         direction = getattr(controller, "_swipe_direction", None)
-        return ("two_fingers", CAPSULE_SWIPE_TEXT.get(direction, "双指滚动"), None)
+        return _cap("two_fingers", CAPSULE_SWIPE_TEXT.get(direction, "双指滚动"), None)
 
     hold_g = getattr(controller, "_hold_gesture", None)
     if hold_g in CAPSULE_HOLD_INFO:
@@ -3715,17 +3791,22 @@ def capsule_display_state(controller):
                 progress = float(controller.hold_progress())
             except Exception:
                 progress = 0.0
-        return (icon_key, text, max(0.0, min(1.0, progress)))
+        return _cap(icon_key, text, max(0.0, min(1.0, progress)))
 
     sg = getattr(controller, "static_gesture", "None")
     if sg == "Pointing_Up":
         arrow_d = getattr(controller, "arrow_direction", None)
         icon_key, text = CAPSULE_POINTING_INFO.get(arrow_d, ("pointing_up", "食指指向"))
-        return (icon_key, text, None)
+        return _cap(icon_key, text, None)
     if sg in CAPSULE_STATIC_INFO:
         icon_key, text = CAPSULE_STATIC_INFO[sg]
-        return (icon_key, text, None)
-    return ("ready", "等待手势", None)
+        if sg in MAPPABLE_GESTURES:
+            # 4 个单次手势的动作名跟随当前映射（改绑后胶囊显示它现在触发的动作）
+            _act = normalize_mapping(getattr(controller, "STATIC_CLICK", None)).get(sg, DEFAULT_MAPPING[sg])
+            text = {"left": "左键单击", "right": "右键单击",
+                    "double": "左键双击", "enter": "Enter 回车"}[_act]
+        return _cap(icon_key, text, None)
+    return _cap("ready", "等待手势", None)
 
 
 def _enable_dpi_awareness():
@@ -3774,11 +3855,13 @@ def _window_exists(title: str) -> bool:
 
 
 def _position_windows(preview_visible: bool, panel_visible: bool,
-                      preview_w: int, screen_w: int, screen_h: int):
-    """按当前可见窗口排版并置顶（预览在左，控制面板在右/居中）。"""
+                      preview_w: int, screen_w: int, screen_h: int,
+                      mapping_visible: bool = False):
+    """按当前可见窗口排版并置顶（预览在左，控制面板在右，映射窗口再往右；放不下时居中）。"""
     px, py = 36, 70
     actual_pw = int(preview_w or 960)
     panel_w, panel_h = PANEL_W, PANEL_H
+    map_w, map_h = MAP_W, MAP_H
     try:
         if preview_visible:
             _, _, rw, _ = cv2.getWindowImageRect(PREVIEW_TITLE)
@@ -3793,12 +3876,20 @@ def _position_windows(preview_visible: bool, panel_visible: bool,
                 panel_w, panel_h = int(rw), int(rh)
     except Exception:
         pass
+    try:
+        if mapping_visible:
+            _, _, rw, rh = cv2.getWindowImageRect(MAPPING_TITLE)
+            if rw > 0 and rh > 0:
+                map_w, map_h = int(rw), int(rh)
+    except Exception:
+        pass
     if preview_visible:
         try:
             cv2.moveWindow(PREVIEW_TITLE, px, py)
         except Exception:
             pass
         _pin_preview_topmost()
+    panel_x = None
     if panel_visible:
         panel_y = max(12, min(py, screen_h - panel_h - 56))
         if preview_visible:
@@ -3812,6 +3903,21 @@ def _position_windows(preview_visible: bool, panel_visible: bool,
         except Exception:
             pass
         _pin_window_topmost(PANEL_TITLE)
+    if mapping_visible:
+        map_y = max(12, min(py, screen_h - map_h - 56))
+        if panel_visible and panel_x is not None and panel_x + panel_w + 24 + map_w <= screen_w - 12:
+            map_x = panel_x + panel_w + 24
+        elif (not panel_visible) and preview_visible and px + actual_pw + 24 + map_w <= screen_w - 12:
+            map_x = px + actual_pw + 24
+        else:
+            # 屏幕放不下三列：居中显示（可自行拖动/缩放窗口）
+            map_x = max(12, (screen_w - map_w) // 2)
+            map_y = max(12, (screen_h - map_h) // 2 - 40)
+        try:
+            cv2.moveWindow(MAPPING_TITLE, map_x, map_y)
+        except Exception:
+            pass
+        _pin_window_topmost(MAPPING_TITLE)
 
 
 def _make_paused_frame(base_bgr):
@@ -3898,6 +4004,8 @@ def run(args):
     controller.ZOOM_SPEED = float(settings.get("zoom_speed"))
     controller.ZOOM_TICK_INTERVAL = controller.ZOOM_TICK_INTERVAL_BASE / max(0.1, controller.ZOOM_SPEED)
     controller.VOLUME_INVERT = bool(settings.get("volume_invert"))
+    controller.ui_lang = normalize_lang(settings.get("language"))
+    controller.STATIC_CLICK = normalize_mapping(settings.get("mapping"))
     if getattr(args, "no_five_pinch", False):
         controller.FIVE_PINCH_ENABLED = False
         settings.set("five_pinch_enabled", False)
@@ -3958,8 +4066,13 @@ def run(args):
     panel = ControlPanel(controller, settings, tuner, control_enabled=control_live,
                          updater=updater) if show else None
     panel_visible = bool(want_panel and panel is not None)
+    # 修改映射窗口：只在托盘菜单「修改映射…」/ 收起时开关，默认不显示
+    mapping_panel = MappingPanel(controller, settings,
+                                 icon_dir=os.path.join(ASSETS, "gesture_icons")) if show else None
+    mapping_visible = False
     preview_pinned = False
     panel_pinned = False
+    mapping_pinned = False
     # 是否已经由 cv2.imshow 真正创建过窗口：用于先检测“点 X 关闭”再决定是否渲染，
     # 避免窗口已关闭时仍多渲染一帧（甚至被 imshow 重新建出来）。
     preview_window_live = False
@@ -3983,12 +4096,15 @@ def run(args):
         ui_state["size"] = (int(img.shape[1]), int(img.shape[0]))
         cv2.imshow(PREVIEW_TITLE, img)
     panel_window_live = False
+    mapping_window_live = False
     # OpenCV 窗口默认使用 HighGUI 图标；每个新窗口首次显示后写入 QuickFinger 应用图标
     preview_icon_applied = False
     panel_icon_applied = False
+    mapping_icon_applied = False
     # 仅在窗口真正可见时才渲染/绘制（写入统计，便于验证后台没有空转渲染）
     preview_render_frames = 0
     panel_render_frames = 0
+    mapping_render_frames = 0
     needs_position = bool(preview_visible or panel_visible)
     tray_state = None
     tray = None
@@ -3996,11 +4112,14 @@ def run(args):
     if tray_enabled:
         tray_state = TrayState(control_enabled=control_live,
                                control_toggleable=control_toggleable)
+        tray_state.set_language(normalize_lang(settings.get("language")))
         tray_state.set_panel_visible(panel_visible)
         tray_state.set_preview_visible(preview_visible)
+        tray_state.set_mapping_visible(mapping_visible)
         if updater is not None:
             _usnap = updater.snapshot()
-            tray_state.set_update_info(_usnap.get("menu_label", "检查更新"),
+            tray_state.set_update_info(tr_updater(_usnap.get("menu_label", "检查更新"),
+                                                  settings.get("language")),
                                        bool(_usnap.get("busy", False)))
         tray = TrayApp(tray_state, icon_path=APP_ICON_PATH)
         try:
@@ -4100,12 +4219,28 @@ def run(args):
                         pass
                     if tray_state is not None:
                         tray_state.set_panel_visible(False)
+                if (mapping_panel is not None and mapping_visible and mapping_window_live
+                        and not _window_exists(MAPPING_TITLE)):
+                    mapping_visible = False
+                    mapping_pinned = False
+                    mapping_window_live = False
+                    mapping_icon_applied = False
+                    try:
+                        cv2.destroyWindow(MAPPING_TITLE)
+                    except Exception:
+                        pass
+                    if tray_state is not None:
+                        tray_state.set_mapping_visible(False)
 
-            # ---- 同步托盘里的更新状态/菜单文案 ----
-            if tray_state is not None and updater is not None:
-                _usnap = updater.snapshot()
-                tray_state.set_update_info(_usnap.get("menu_label", "检查更新"),
-                                           bool(_usnap.get("busy", False)))
+            # ---- 同步托盘里的更新状态/菜单文案（跟随界面语言） ----
+            if tray_state is not None:
+                _lang = normalize_lang(settings.get("language"))
+                if tray_state.set_language(_lang) and tray is not None:
+                    tray.refresh_tip()
+                if updater is not None:
+                    _usnap = updater.snapshot()
+                    tray_state.set_update_info(tr_updater(_usnap.get("menu_label", "检查更新"), _lang),
+                                               bool(_usnap.get("busy", False)))
 
             # ---- 托盘菜单动作（主线程统一开关窗口/退出） ----
             if tray is not None:
@@ -4157,6 +4292,33 @@ def run(args):
                             preview_icon_applied = False
                         if tray_state is not None:
                             tray_state.set_preview_visible(preview_visible)
+                    elif action == "toggle_mapping":
+                        if mapping_panel is None:
+                            continue
+                        mapping_visible = not mapping_visible
+                        if mapping_visible:
+                            try:
+                                mapping_panel.open_window()
+                                mapping_panel.render(force=True)
+                                mapping_pinned = False
+                                mapping_window_live = False   # 等本帧 imshow 后再标记为已显示
+                                mapping_icon_applied = False
+                                needs_position = True
+                            except Exception as exc:
+                                print("MAPPING-> 映射窗口显示失败：", exc)
+                                mapping_visible = False
+                                mapping_window_live = False
+                                mapping_icon_applied = False
+                        else:
+                            try:
+                                cv2.destroyWindow(MAPPING_TITLE)
+                            except Exception:
+                                pass
+                            mapping_pinned = False
+                            mapping_window_live = False
+                            mapping_icon_applied = False
+                        if tray_state is not None:
+                            tray_state.set_mapping_visible(mapping_visible)
                     elif action == "toggle_control":
                         if not control_toggleable:
                             continue
@@ -4242,7 +4404,8 @@ def run(args):
                     if preview_visible and paused_frame is not None:
                         _show_preview_image(annotate_dynamic(
                                 paused_frame, None, controller, frame_idx, fps_ema,
-                                0.0, False, show_guide=ui_state["guide"]))
+                                0.0, False, show_guide=ui_state["guide"],
+                                lang=normalize_lang(settings.get("language"))))
                         preview_window_live = True
                         if not preview_icon_applied:
                             preview_icon_applied = apply_window_icon(PREVIEW_TITLE, APP_ICON_PATH)
@@ -4252,17 +4415,26 @@ def run(args):
                         panel_render_frames += 1
                         if not panel_icon_applied:
                             panel_icon_applied = apply_window_icon(PANEL_TITLE, APP_ICON_PATH)
-                    active_windows = bool(preview_visible or (panel is not None and panel_visible))
+                    if mapping_panel is not None and mapping_visible:
+                        cv2.imshow(MAPPING_TITLE, mapping_panel.render())
+                        mapping_window_live = True
+                        mapping_render_frames += 1
+                        if not mapping_icon_applied:
+                            mapping_icon_applied = apply_window_icon(MAPPING_TITLE, APP_ICON_PATH)
+                    active_windows = bool(preview_visible or (panel is not None and panel_visible)
+                                          or (mapping_panel is not None and mapping_visible))
                     key = 0xFF
                     if active_windows:
                         if needs_position:
                             sw, sh = get_screen_size()
                             pw = int(out_size[0]) if out_size else args.max_width
                             _position_windows(preview_visible, panel is not None and panel_visible,
-                                              pw, sw, sh)
+                                              pw, sw, sh,
+                                              mapping_visible=bool(mapping_panel is not None and mapping_visible))
                             needs_position = False
                             preview_pinned = bool(preview_visible)
                             panel_pinned = bool(panel is not None and panel_visible)
+                            mapping_pinned = bool(mapping_panel is not None and mapping_visible)
                         else:
                             if preview_visible and not preview_pinned:
                                 _pin_preview_topmost()
@@ -4270,6 +4442,9 @@ def run(args):
                             if panel is not None and panel_visible and not panel_pinned:
                                 _pin_window_topmost(PANEL_TITLE)
                                 panel_pinned = True
+                            if mapping_panel is not None and mapping_visible and not mapping_pinned:
+                                _pin_window_topmost(MAPPING_TITLE)
+                                mapping_pinned = True
                         key = cv2.waitKey(30) & 0xFF
                     else:
                         time.sleep(0.05)
@@ -4437,7 +4612,8 @@ def run(args):
                             print("CAPSULE-> 悬浮胶囊已显示（设置面板里可开关 / 调大小 / 拖动）")
                             capsule_used = True
                     if cap_on:
-                        cap_icon, cap_text, cap_progress = capsule_display_state(controller)
+                        cap_icon, cap_text, cap_progress = capsule_display_state(
+                            controller, normalize_lang(settings.get("language")))
                         capsule.show(cap_icon, cap_text, cap_progress,
                                      float(settings.get("capsule_size")))
                 else:
@@ -4479,12 +4655,14 @@ def run(args):
                 # 实时预览可见时才绘制预览帧；预览未打开时完全不调用 annotate_dynamic
                 frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
                                              fps_ema, last_latency, control_live,
-                                             show_guide=bool(preview_visible and ui_state["guide"]))
+                                             show_guide=bool(preview_visible and ui_state["guide"]),
+                                             lang=normalize_lang(settings.get("language")))
                 preview_render_frames += 1
             elif raw_path:
                 # 仅当用户显式要求保存标注视频时才渲染输出帧（与预览窗口无关）
                 frame_out = annotate_dynamic(frame, latest_info, controller, frame_idx,
-                                             fps_ema, last_latency, control_live)
+                                             fps_ema, last_latency, control_live,
+                                             lang=normalize_lang(settings.get("language")))
 
             if raw_path:
                 if writer is None:
@@ -4506,16 +4684,25 @@ def run(args):
                     panel_render_frames += 1
                     if not panel_icon_applied:
                         panel_icon_applied = apply_window_icon(PANEL_TITLE, APP_ICON_PATH)
-                active_windows = bool(preview_visible or (panel is not None and panel_visible))
+                if mapping_panel is not None and mapping_visible:
+                    cv2.imshow(MAPPING_TITLE, mapping_panel.render())
+                    mapping_window_live = True
+                    mapping_render_frames += 1
+                    if not mapping_icon_applied:
+                        mapping_icon_applied = apply_window_icon(MAPPING_TITLE, APP_ICON_PATH)
+                active_windows = bool(preview_visible or (panel is not None and panel_visible)
+                                      or (mapping_panel is not None and mapping_visible))
                 if active_windows:
                     if needs_position:
                         sw, sh = get_screen_size()
                         pw = int(out_size[0]) if out_size else args.max_width
                         _position_windows(preview_visible, panel is not None and panel_visible,
-                                          pw, sw, sh)
+                                          pw, sw, sh,
+                                          mapping_visible=bool(mapping_panel is not None and mapping_visible))
                         needs_position = False
                         preview_pinned = bool(preview_visible)
                         panel_pinned = bool(panel is not None and panel_visible)
+                        mapping_pinned = bool(mapping_panel is not None and mapping_visible)
                     else:
                         if preview_visible and not preview_pinned:
                             _pin_preview_topmost()
@@ -4523,6 +4710,9 @@ def run(args):
                         if panel is not None and panel_visible and not panel_pinned:
                             _pin_window_topmost(PANEL_TITLE)
                             panel_pinned = True
+                        if mapping_panel is not None and mapping_visible and not mapping_pinned:
+                            _pin_window_topmost(MAPPING_TITLE)
+                            mapping_pinned = True
                     key = cv2.waitKey(1) & 0xFF
                     if key in (ord("q"), 27):
                         break
@@ -4634,6 +4824,9 @@ def run(args):
         "panel_settings": settings.as_dict(),
         "panel": {"available": bool(panel is not None), "visible": bool(panel_visible),
                   "frames_rendered": int(panel_render_frames)},
+        "mapping": {"available": bool(mapping_panel is not None), "visible": bool(mapping_visible),
+                    "frames_rendered": int(mapping_render_frames),
+                    "current": normalize_mapping(settings.get("mapping"))},
         "preview": {"visible": bool(preview_visible),
                     "frames_rendered": int(preview_render_frames)},
         "tray": {"enabled": bool(tray_started)},

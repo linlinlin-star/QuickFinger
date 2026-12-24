@@ -37,6 +37,8 @@ jobs:
             "gesture_media/user_clip/capsule/test_capsule.py",
             "gesture_media/user_clip/control_panel/test_control_panel.py",
             "gesture_media/user_clip/update/test_update.py",
+            "gesture_media/user_clip/i18n/test_i18n.py",
+            "gesture_media/user_clip/mapping/test_mapping.py",
             "gesture_media/user_clip/release/test_release_packaging.py"
           )
           $failed = @()

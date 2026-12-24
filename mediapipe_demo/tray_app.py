@@ -13,6 +13,8 @@ import queue
 import threading
 import time
 
+from i18n import normalize_lang, tr
+
 if os.name == "nt":
     from ctypes import wintypes
 else:  # pragma: no cover - 仅保证非 Windows 环境可 import/编译
@@ -30,8 +32,10 @@ WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
 WM_APP = 0x8000
 WM_TRAYICON = WM_APP + 1
+WM_TRAY_REFRESH = WM_APP + 2
 
 NIM_ADD = 0
+NIM_MODIFY = 1
 NIM_DELETE = 2
 NIF_MESSAGE = 0x0001
 NIF_ICON = 0x0002
@@ -51,6 +55,7 @@ ID_TOGGLE_PREVIEW = 1002
 ID_QUIT = 1003
 ID_UPDATE = 1004
 ID_TOGGLE_CONTROL = 1005
+ID_TOGGLE_MAPPING = 1006
 
 SM_CXSMICON = 49
 SM_CYSMICON = 50
@@ -68,12 +73,26 @@ class TrayState:
         self.control_toggleable = bool(control_toggleable)
         self.panel_visible = False
         self.preview_visible = False
+        self.mapping_visible = False
         self.update_label = "检查更新"
         self.update_busy = False
+        self.language = "zh"
 
     def snapshot(self):
         with self._lock:
             return self.control_enabled, self.panel_visible, self.preview_visible
+
+    def set_language(self, lang: str) -> bool:
+        """设置托盘菜单语言，返回是否发生了变化（变化时主循环会刷新托盘提示）。"""
+        lang = normalize_lang(lang)
+        with self._lock:
+            changed = (lang != self.language)
+            self.language = lang
+            return changed
+
+    def get_language(self) -> str:
+        with self._lock:
+            return self.language
 
     def set_control_enabled(self, enabled: bool):
         with self._lock:
@@ -94,6 +113,14 @@ class TrayState:
     def set_preview_visible(self, visible: bool):
         with self._lock:
             self.preview_visible = bool(visible)
+
+    def set_mapping_visible(self, visible: bool):
+        with self._lock:
+            self.mapping_visible = bool(visible)
+
+    def get_mapping_visible(self) -> bool:
+        with self._lock:
+            return self.mapping_visible
 
     def set_update_info(self, label: str, busy: bool = False):
         with self._lock:
@@ -151,6 +178,29 @@ else:  # pragma: no cover
     NOTIFYICONDATAW_TYPE = None
 
 
+def tray_menu_texts(lang: str, control_on: bool, toggleable: bool,
+                    panel_vis: bool, preview_vis: bool, mapping_vis: bool = False) -> dict:
+    """托盘右键菜单 / 提示文案（按语言本地化，纯函数便于测试）。"""
+    if control_on:
+        status = tr("QuickFinger · 接管中", lang)
+    elif toggleable:
+        status = tr("QuickFinger · 已取消接管（摄像头已关）", lang)
+    else:
+        status = tr("QuickFinger · 模拟模式", lang)
+    texts = {
+        "status": status,
+        "control": None,
+        "panel": tr("收起设置面板", lang) if panel_vis else tr("打开设置面板", lang),
+        "preview": tr("收起实时预览", lang) if preview_vis else tr("打开实时预览", lang),
+        "mapping": tr("收起映射窗口", lang) if mapping_vis else tr("修改映射…", lang),
+        "quit": tr("退出 QuickFinger", lang),
+        "tooltip": tr("QuickFinger 手势控制（右键菜单）", lang),
+    }
+    if toggleable:
+        texts["control"] = tr("取消接管", lang) if control_on else tr("恢复接管", lang)
+    return texts
+
+
 class TrayApp:
     """Windows 系统托盘图标与右键菜单。
 
@@ -159,6 +209,7 @@ class TrayApp:
       - 取消接管 / 恢复接管（仅真实接管模式下显示）
       - 打开/收起设置面板
       - 打开/收起实时预览
+      - 修改映射… / 收起映射窗口（4 个单次手势 ↔ 4 个单次动作）
       - 检查更新 / 发现新版本·下载 / 安装并重启（由更新状态动态变化）
       - 退出 QuickFinger
     左键单击（含双击去抖）托盘图标 = 打开/收起设置面板。
@@ -225,6 +276,15 @@ class TrayApp:
             except queue.Empty:
                 break
         return actions
+
+    def refresh_tip(self):
+        """语言切换后刷新托盘图标悬停提示（线程安全：投递消息到托盘窗口线程）。"""
+        hwnd = self._hwnd
+        if hwnd and self._user32 is not None:
+            try:
+                self._user32.PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0)
+            except Exception:
+                pass
 
     @property
     def error(self):
@@ -391,8 +451,18 @@ class TrayApp:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = hicon
-        nid.szTip = "QuickFinger 手势控制（右键菜单）"
+        nid.szTip = tr("QuickFinger 手势控制（右键菜单）", self.state.get_language())
         return nid
+
+    def _apply_tip(self):
+        """按当前语言更新托盘图标悬停提示。"""
+        if not self._icon_added or not self._hwnd or self._shell32 is None:
+            return
+        try:
+            nid = self._make_nid(self._hwnd, self._hicon)
+            self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 菜单/窗口过程
     def _handle_command(self, cmd: int):
@@ -404,6 +474,8 @@ class TrayApp:
             self._actions.put("update_primary")
         elif cmd == ID_TOGGLE_CONTROL:
             self._actions.put("toggle_control")
+        elif cmd == ID_TOGGLE_MAPPING:
+            self._actions.put("toggle_mapping")
         elif cmd == ID_QUIT:
             self._actions.put("quit")
 
@@ -421,29 +493,25 @@ class TrayApp:
         if not menu:
             return
         try:
+            self._apply_tip()
             control_on, panel_vis, preview_vis = self.state.snapshot()
+            mapping_vis = self.state.get_mapping_visible()
             toggleable = self.state.can_toggle_control()
-            if control_on:
-                status = "QuickFinger · 接管中"
-            elif toggleable:
-                status = "QuickFinger · 已取消接管（摄像头已关）"
-            else:
-                status = "QuickFinger · 模拟模式"
-            u.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status)
+            texts = tray_menu_texts(self.state.get_language(), control_on, toggleable,
+                                    panel_vis, preview_vis, mapping_vis)
+            u.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, texts["status"])
             if toggleable:
-                control_label = "取消接管" if control_on else "恢复接管"
-                u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_CONTROL, control_label)
+                u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_CONTROL, texts["control"])
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            panel_label = "收起设置面板" if panel_vis else "打开设置面板"
-            preview_label = "收起实时预览" if preview_vis else "打开实时预览"
             update_label, update_busy = self.state.update_snapshot()
-            u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PANEL, panel_label)
-            u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PREVIEW, preview_label)
+            u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PANEL, texts["panel"])
+            u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_PREVIEW, texts["preview"])
+            u.AppendMenuW(menu, MF_STRING, ID_TOGGLE_MAPPING, texts["mapping"])
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             update_flags = MF_STRING | (MF_GRAYED if update_busy else 0)
             u.AppendMenuW(menu, update_flags, ID_UPDATE, update_label)
             u.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            u.AppendMenuW(menu, MF_STRING, ID_QUIT, "退出 QuickFinger")
+            u.AppendMenuW(menu, MF_STRING, ID_QUIT, texts["quit"])
             pt = wintypes.POINT()
             u.GetCursorPos(ctypes.byref(pt))
             u.SetForegroundWindow(hwnd)
@@ -467,6 +535,9 @@ class TrayApp:
                 return 0
             if msg == WM_COMMAND:
                 self._handle_command(int(wparam) & 0xFFFF)
+                return 0
+            if msg == WM_TRAY_REFRESH:
+                self._apply_tip()
                 return 0
             if msg == WM_CLOSE:
                 u.DestroyWindow(hwnd)

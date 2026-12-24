@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 import numpy as np
 
 import run_stream as rs
+from gesture_mapping import ensure_circle_alpha
 
 if os.name == "nt":
     from ctypes import wintypes
@@ -30,6 +31,7 @@ MIN_SCALE = 0.35             # 最小 0.35×：圆形胶囊约 32px（主体 24p
 MAX_SCALE = 1.40
 COMPACT_THRESHOLD = 0.80     # scale <= 0.80 时进入只显示图标的圆形胶囊模式
 BASE_HEIGHT = 68.0           # scale=1.0 时胶囊主体高度（px）
+MAX_TEXT_W = 196.0           # scale=1.0 时文字可用最大宽度（超出用省略号，避免过长/溢出）
 ICON_SIZE = 128
 
 # 单色暗黑胶囊配色（RGBA）
@@ -38,6 +40,20 @@ CAP_BORDER = (66, 66, 72, 255)
 CAP_TEXT = (247, 247, 249, 255)
 RING_TRACK = (72, 72, 78, 230)
 RING_PROGRESS = (244, 244, 247, 255)
+
+
+def fit_capsule_text(draw, text: str, font, max_w: int) -> str:
+    """文字超出最大宽度时截断并加省略号，保证胶囊内文字不溢出 / 不过宽。"""
+    text = str(text or "")
+    if not text:
+        return ""
+    if draw.textbbox((0, 0), text, font=font)[2] <= max_w:
+        return text
+    ell = "…"
+    while text and draw.textbbox((0, 0), text + ell, font=font)[2] > max_w:
+        text = text[:-1]
+    text = text.rstrip()
+    return (text + ell) if text else ""
 
 
 def render_capsule(icon_dir: str, icon_key: str, action_text: str,
@@ -58,6 +74,8 @@ def render_capsule(icon_dir: str, icon_key: str, action_text: str,
         font_px = max(15, int(round(17 * scale)))
         font = rs.font(rs.FONT_BOLD, font_px)
         tmp = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+        max_text_w = max(24, int(round(MAX_TEXT_W * scale)))
+        action_text = fit_capsule_text(tmp, action_text, font, max_text_w)
         bb = tmp.textbbox((0, 0), action_text, font=font)
         text_w = max(1, bb[2] - bb[0])
         pad_x = max(8, int(round(12 * scale)))
@@ -86,6 +104,8 @@ def render_capsule(icon_dir: str, icon_key: str, action_text: str,
         path = os.path.join(icon_dir, icon_key + ".png")
         try:
             icon = Image.open(path).convert("RGBA")
+            # 方形不透明图标（缺透明通道）裁圆，避免亮色方角在胶囊里溢出
+            icon = ensure_circle_alpha(icon)
             if icon.size != (ICON_SIZE, ICON_SIZE):
                 icon = icon.resize((ICON_SIZE, ICON_SIZE), Image.Resampling.LANCZOS)
         except Exception:
